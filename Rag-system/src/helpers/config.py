@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     EMBEDDING_BACKEND: str
 
     OPENAI_API_KEY: str = None
-    OPENAI_API_URL: str = None
+    OPENAI_API_URL: Optional[str] = None
     COHERE_API_KEY: str = None
     HUGGINGFACE_API_KEY: str = None
     HUGGINGFACE_EMBEDDING_MODEL: str = "sentence-transformers/all-MiniLM-L6-v2"
@@ -51,7 +51,7 @@ class Settings(BaseSettings):
 #=======================vlm=======================
     VLM_BACKEND: str = None
     OLLAMA_API_KEY: str = None
-    OLLAMA_API_URL: str = None
+    OLLAMA_API_URL: Optional[str] = None
     VLM_MODEL_ID: str = None
     VLM_DEFAULT_MAX_OUTPUT_TOKENS: int = 20000
     VLM_DEFAULT_TEMPERATURE:float =0.1

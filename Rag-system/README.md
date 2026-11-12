@@ -1184,7 +1184,7 @@ docker compose config --services
 Check PostgreSQL readiness (replace the host port if needed):
 
 ```bash
-pg_isready -h 127.0.0.1 -p 5000 -U postgres
+pg_isready -h 127.0.0.1 -p 5432 -U postgres
 ```
 
 ## 15.6 Run Database Migrations

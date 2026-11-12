@@ -14,6 +14,9 @@ from stores.sql.SQLValidator import (
     SQLValidationError,
 )
 
+import sqlglot
+from sqlglot import exp
+
 from stores.sql.templates import SQLTemplateParser
 from stores.sql.SchemaCache import schema_cache
 
@@ -26,6 +29,7 @@ from stores.llm.LLMEnums import (
     HuggingFaceEnums,
 )
 
+from stores.sql.SchemaHints import add_schema_hints, dialect_notes, join_hint
 
 # ============================================================
 # Logger
@@ -34,53 +38,7 @@ from stores.llm.LLMEnums import (
 logger = logging.getLogger("uvicorn.error")
 
 
-from stores.sql.SchemaHints import add_schema_hints, dialect_notes, join_hint
-
-
 class SQLController:
-
-    # ========================================================
-    # Semantic Verifier System Prompt
-    # ========================================================
-
-    semantic_system_prompt = """
-You are a neutral SQL semantic verifier.
-
-Evaluate ONLY the current:
-- user question
-- database schema
-- generated SQL
-- query result
-
-Do not use unrelated examples.
-
-Do not assume a specific table, column, field, or business
-concept unless it appears in the CURRENT question and schema.
-
-Do not generate a new SQL query.
-
-Your job is semantic verification only.
-
-Return ONLY valid JSON.
-"""
-
-    # ========================================================
-    # SQL Correction System Prompt
-    # ========================================================
-
-    correction_system_prompt = """
-You are a SQL correction engine.
-
-Correct ONLY the current SQL using:
-- current user question
-- current schema
-- current SQL
-- current error
-
-Do not use unrelated examples.
-
-Return exactly one SELECT statement.
-"""
 
     # ========================================================
     # Constructor
@@ -105,8 +63,6 @@ Return exactly one SELECT statement.
         database_url: str,
     ) -> SQLModel:
 
-        # Which database may be used is decided by the server
-        # (SQL_DATABASE_URL), not by the client.
         provider, database_url = resolve_sql_target(
             provider,
             database_url,
@@ -545,8 +501,8 @@ Return exactly one SELECT statement.
 
             validated_sql = (
                 self._validate_sql(
-                provider=provider,
-                database_url=database_url,
+                    provider=provider,
+                    database_url=database_url,
                     query=query,
                     schema=schema,
                     max_rows=max_rows,
@@ -1141,7 +1097,7 @@ Return only the corrected SQL.
 
         chat_history = [
             self.generation_client.construct_prompt(
-                prompt=self.correction_system_prompt,
+                prompt=self.sql_template_parser.get("correction_system_prompt"),
                 role=OpenAIEnums.SYSTEM.value,
             )
         ]
@@ -1272,13 +1228,21 @@ Return only the corrected SQL.
 
                 validated_sql = (
                     self._validate_sql(
-                provider=provider,
-                database_url=database_url,
+                        provider=provider,
+                        database_url=database_url,
                         query=current_sql,
                         schema=schema,
                         max_rows=max_rows,
                     )
                 )
+
+                # Soft check: asks the model to fix the SQL while retries
+                # remain; on the last attempt a valid SQL is accepted.
+                alignment_error = self._check_question_alignment(
+                    question, validated_sql, schema
+                )
+                if alignment_error and attempts <= max_retries:
+                    raise SQLValidationError(alignment_error)
 
                 logger.info(
                     "[SQL DEBUG] VALIDATION SUCCESS | %s",
@@ -1308,7 +1272,7 @@ Return only the corrected SQL.
                     raise ValueError(
                         "SQL validation failed after "
                         f"{max_retries} retries. "
-                        f"Last error: {error_message}"
+                        f"Last error: {error_message} | Last SQL: {current_sql}"
                     )
 
                 current_sql = (
@@ -2078,7 +2042,7 @@ Rules:
 
         chat_history = [
             self.generation_client.construct_prompt(
-                prompt=self.semantic_system_prompt,
+                prompt=self.sql_template_parser.get("semantic_system_prompt"),
                 role=OpenAIEnums.SYSTEM.value,
             )
         ]
@@ -2614,8 +2578,8 @@ Rules:
     # Format Schema
     # ========================================================
 
-    @staticmethod
     def _format_schema(
+        self,
         schema: Dict[str, Any],
     ) -> str:
 
@@ -2778,9 +2742,101 @@ Rules:
 
             schema_parts.append("")
 
+        # Replace the hardcoded QUERY_RULES_HINT with the template parser
+        schema_parts.append(
+            self.sql_template_parser.get("query_rules_hint")
+        )
+
         return "\n".join(
             schema_parts
         )
+
+    @staticmethod
+    def _check_question_alignment(question, sql, schema):
+        """Returns an error message for the LLM, or None if the SQL looks fine."""
+        try:
+            root = sqlglot.parse_one(sql)
+        except Exception:
+            return None
+
+        q = (question or "").translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+
+        is_id = lambda n: n == "id" or n.endswith("_id")
+        not_label = ("update", "date", "time", "_at")
+
+        def is_label(col):
+            n = col["name"].lower()
+            return (
+                str(col.get("type", "")).upper().startswith(("TEXT", "VARCHAR", "CHAR"))
+                and not is_id(n)
+                and not any(w in n for w in not_label)
+            )
+
+        # an id can be turned into a readable name only by the table it BELONGS to
+        # (customer_id -> customer, product_id -> products), not by every table
+        # that merely holds it as a foreign key (store_id inside customer).
+        has_label_table = {}
+        for table, info in schema.items():
+            cols = (info or {}).get("columns", [])
+            if not any(is_label(c) for c in cols):
+                continue
+            t = table.lower()
+            owners = {t + "_id", t.rstrip("s") + "_id"}
+            for c in cols:
+                n = c["name"].lower()
+                if is_id(n) and (n in owners or (c.get("primary_key") and n == t + "_id")):
+                    has_label_table[n] = True
+
+        # 1) ranking nobody asked for
+        if (
+            re.search(r"\b(RANK|DENSE_RANK|ROW_NUMBER)\s*\(\s*\)\s*OVER\s*\(\s*ORDER\s+BY", sql, re.I)
+            and not re.search(r"ترتيب|rank", q, re.I)
+        ):
+            return (
+                "The question does not ask for a ranking. Do not use RANK()/ROW_NUMBER(). "
+                "Use ORDER BY <metric> DESC LIMIT N, and return the descriptive columns "
+                "plus the metric, JOINing the table that holds them."
+            )
+
+        # 2) guessed id numbers (department_id = 6) that the question never mentioned
+        numbers = set(re.findall(r"\d+", q))
+        for node in root.find_all(exp.EQ, exp.NEQ):
+            left, right = node.this, node.expression
+            if (
+                isinstance(left, exp.Column) and is_id(left.name.lower())
+                and isinstance(right, exp.Literal) and not right.is_string
+                and right.name not in numbers
+            ):
+                return (
+                    f"Do not guess the value of {left.name}. The question never gives it. "
+                    "JOIN the lookup table and filter by its name column instead."
+                )
+
+        # 3) output is only ids + numbers, but a table can give the readable name
+        select = root if isinstance(root, exp.Select) else root.find(exp.Select)
+        if select is not None and not re.search(r"\bid\b|رقم|معرف|معرّف|كود|ترتيب|rank", q, re.I):
+            ids, labelled = [], False
+            for proj in select.expressions:
+                inner = proj.this if isinstance(proj, exp.Alias) else proj
+                if isinstance(inner, exp.Column):
+                    name = inner.name.lower()
+                    if is_id(name):
+                        ids.append(name)
+                    elif any(
+                        is_label(c)
+                        for info in schema.values()
+                        for c in (info or {}).get("columns", [])
+                        if c["name"].lower() == name
+                    ):
+                        labelled = True
+            if ids and not labelled and any(has_label_table.get(i) for i in ids):
+                return (
+                    f"The result shows only {', '.join(ids)} (identifiers), which are not readable. "
+                    "JOIN the table that has the descriptive name (e.g. a name/title column) "
+                    "and return that name instead of the id."
+                )
+
+        return None
 
     # ========================================================
     # Quote SQL Identifier

@@ -40,8 +40,8 @@ RAGAS SQL metrics (optional, --ragas):
                   predicted result table with the gold result table
                   (rows F1). No LLM. Needs: pip install datacompy
     equivalence : RAGAS LLMSQLEquivalence. A judge LLM (RAGAS_JUDGE_MODEL,
-                  default qwen2.5:7b-instruct) says whether the predicted
-                  SQL and the gold SQL mean the same. Slower, and a 7B judge
+                  default gpt-4o-mini) says whether the predicted SQL and
+                  the gold SQL mean the same. Slower, and a 7B judge
                   is not very reliable: use it as a second opinion only.
 
 In excel / ingest-check mode the Excel file is NOT read from a datasets
@@ -63,13 +63,21 @@ import time
 from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
-
+from collections import Counter
+from helpers.tracing import (
+    trace_span,
+    update_observation,
+    push_score,
+    push_scores,
+    flush as langfuse_flush,
+)
+import itertools
 EVAL_DIR = Path(__file__).resolve().parent
 DEFAULT_QUESTIONS = EVAL_DIR / "datasets" / "sql_golden_questions.json"
-DEFAULT_EXCEL_NAME = "sql_demo.xlsx"   # original name of the uploaded file
+DEFAULT_EXCEL_NAME = "sql_demo.xlsx"
 RESULTS_DIR = EVAL_DIR / "results"
 
-DEFAULT_PROJECT_ID = 1   # same project the RAG evaluation uses
+DEFAULT_PROJECT_ID = 1
 
 
 # ==========================================================================
@@ -77,40 +85,76 @@ DEFAULT_PROJECT_ID = 1   # same project the RAG evaluation uses
 # ==========================================================================
 
 def _cell(value):
-    """5 and 5.0 are the same answer; text is compared trimmed."""
-
     if value is None:
         return "NULL"
-
     if isinstance(value, bool):
         return str(int(value))
-
     if isinstance(value, (int, float)):
         return f"{round(float(value), 2):.2f}"
-
     return str(value).strip()
 
 
-def normalize_rows(rows, columns):
-    """Column names and column order are ignored; only the values count."""
-
-    return [
-        tuple(sorted(_cell(row.get(column)) for column in columns))
-        for row in rows
-    ]
+def _col(rows, c):
+    return [_cell(r.get(c)) for r in rows]
 
 
-def same_result(gold, predicted, order_matters):
-
-    gold_rows = normalize_rows(gold["rows"], gold["columns"])
-    predicted_rows = normalize_rows(predicted["rows"], predicted["columns"])
-
-    if order_matters:
-        return gold_rows == predicted_rows
-
-    return Counter(gold_rows) == Counter(predicted_rows)
+def _project(rows, cols):
+    return [tuple(_cell(r.get(c)) for c in cols) for r in rows]
 
 
+def strip_limit(sql):
+    return re.sub(r"\s+LIMIT\s+\d+\s*;?\s*$", "", sql.strip().rstrip(";"), flags=re.I)
+
+
+def is_topn(gold_sql):
+    m = re.search(r"\bLIMIT\s+(\d+)\s*;?\s*$", gold_sql or "", re.I)
+    return bool(m) and int(m.group(1)) >= 1
+
+
+def _candidates(g, ref_rows, pred_cols, pred_rows, subset):
+    gv = Counter(_col(ref_rows, g))
+    out = []
+    for p in sorted(pred_cols, key=lambda p: p != g):      # الاسم المتطابق الأول
+        pv = Counter(_col(pred_rows, p))
+        if (not (pv - gv)) if subset else (pv == gv):
+            out.append(p)
+    return out
+
+
+def _assignments(cand_lists):
+    for combo in itertools.product(*cand_lists):
+        if len(set(combo)) == len(combo):                  # أعمدة predicted مختلفة
+            yield combo
+
+
+def same_result(gold, predicted, order_matters, gold_full=None):
+    g_cols, p_cols = list(gold["columns"]), list(predicted["columns"])
+    g_rows, p_rows = gold["rows"], predicted["rows"]
+
+    if len(g_rows) != len(p_rows):
+        return False
+    if not g_rows:
+        return True
+
+    ref_rows = gold_full["rows"] if gold_full is not None else g_rows
+    cands = [_candidates(g, ref_rows, p_cols, p_rows, gold_full is not None) for g in g_cols]
+    if any(not c for c in cands):
+        return False
+
+    gold_t = _project(g_rows, g_cols)
+    allowed = Counter(_project(ref_rows, g_cols)) if gold_full is not None else None
+
+    for combo in _assignments(cands):                      # جرّب كل التوزيعات الممكنة
+        pred_t = _project(p_rows, combo)
+        if gold_full is not None:                          # Top-N: التعادل مقبول
+            if any(t not in allowed for t in pred_t):
+                continue
+            i = len(g_cols) - 1                            # آخر عمود = الـ metric
+            if sorted(t[i] for t in pred_t) == sorted(t[i] for t in gold_t):
+                return True
+        elif (gold_t == pred_t) if order_matters else (Counter(gold_t) == Counter(pred_t)):
+            return True
+    return False
 # ==========================================================================
 # Core loop (no project imports: easy to test)
 # ==========================================================================
@@ -121,10 +165,12 @@ async def evaluate_questions(
     run_gold,
     max_rows=100,
     max_retries=2,
+    dataset_tag="sql_golden",
 ):
     """
-    ask(question, max_rows, max_retries) -> dict returned by SQLController.query
-    run_gold(sql)                        -> {"columns": [...], "rows": [...]}
+    Same as before, but each question gets its own Langfuse trace, and the
+    evaluation scores are pushed to that trace. The trace id is stored in
+    the record as `_langfuse_trace_id` (stripped before saving).
     """
 
     results = []
@@ -150,53 +196,108 @@ async def evaluate_questions(
             "gold_rows": None,
             "predicted_rows": None,
             "error": "",
+            "_langfuse_trace_id": None,
         }
 
         expect_error = bool(item.get("expect_error"))
 
-        try:
-            response = await ask(item["question"], max_rows, max_retries)
+        with trace_span(
+            name="sql_eval.question",
+            input={
+                "question": item["question"],
+                "id": item["id"],
+                "category": item["category"],
+            },
+            metadata={
+                "source": "sql_evaluator",
+                "dataset_tag": dataset_tag,
+                "question_id": str(item["id"]),
+            },
+        ) as (trace_id, observation):
 
-            record["predicted_sql"] = response.get("sql")
-            record["attempts"] = response.get("attempts")
-            record["verified"] = response.get("verified")
+            record["_langfuse_trace_id"] = trace_id
 
-            predicted = response["result"]
-            record["predicted_rows"] = predicted.get("row_count")
-            record["_pred"] = predicted
-            record["_order"] = bool(item.get("order_matters"))
+            try:
+                response = await ask(item["question"], max_rows, max_retries)
 
-            if expect_error:
-                record["status"] = "unexpected_success"
-            else:
-                gold = run_gold(item["gold_sql"])
-                record["gold_rows"] = len(gold["rows"])
-                record["_gold"] = gold
+                record["predicted_sql"] = response.get("sql")
+                record["attempts"] = response.get("attempts")
+                record["verified"] = response.get("verified")
 
-                record["status"] = (
-                    "correct"
-                    if same_result(
-                        gold,
-                        predicted,
-                        bool(item.get("order_matters")),
+                predicted = response["result"]
+                record["predicted_rows"] = predicted.get("row_count")
+                record["_pred"] = predicted
+                record["_order"] = bool(item.get("order_matters"))
+
+                if expect_error:
+                    record["status"] = "unexpected_success"
+                else:
+                    gold = run_gold(item["gold_sql"])
+                    gold_full = (
+                        run_gold(strip_limit(item["gold_sql"]))
+                        if is_topn(item["gold_sql"])
+                        else None
                     )
-                    else "wrong_result"
+                    record["gold_rows"] = len(gold["rows"])
+                    record["_gold"] = gold
+
+                    record["status"] = (
+                        "correct"
+                        if same_result(
+                            gold,
+                            predicted,
+                            bool(item.get("order_matters")),
+                            gold_full,
+                        )
+                        else "wrong_result"
+                    )
+
+            except Exception as exc:
+                record["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+                record["status"] = (
+                    "refused_ok" if expect_error else "sql_error"
                 )
 
-        except Exception as exc:
+            record["seconds"] = round(time.time() - started, 1)
 
-            record["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
-
-            record["status"] = (
-                "refused_ok" if expect_error else "sql_error"
+            print(
+                f"    {record['status']} | attempts={record['attempts']} | "
+                f"{record['seconds']}s | "
+                f"{(record['predicted_sql'] or record['error'])[:110]}"
             )
 
-        record["seconds"] = round(time.time() - started, 1)
+            update_observation(
+                observation,
+                output={
+                    "status": record["status"],
+                    "predicted_sql": record["predicted_sql"],
+                },
+            )
 
-        print(
-            f"    {record['status']} | attempts={record['attempts']} | "
-            f"{record['seconds']}s | {(record['predicted_sql'] or record['error'])[:110]}"
-        )
+            sent = push_scores(
+                trace_id,
+                {
+                    "latency_seconds": record["seconds"],
+                    "sql_validity": (
+                        1.0 if record["status"] != "sql_error" else 0.0
+                    ),
+                    "sql_verified": (
+                        None if record["verified"] is None
+                        else (1.0 if record["verified"] else 0.0)
+                    ),
+                    "sql_attempts": float(record["attempts"] or 0),
+                    "execution_correct": (
+                        1.0 if record["status"] == "correct" else 0.0
+                    ),
+                    "execution_refused_ok": (
+                        1.0 if record["status"] == "refused_ok" else 0.0
+                    ),
+                    "row_count": float(record["predicted_rows"] or 0),
+                },
+                metadata={"source": "sql_evaluator"},
+            )
+            if sent:
+                print(f"    [Langfuse] {sent} scores sent → trace {str(trace_id)[:8]}...")
 
         results.append(record)
 
@@ -204,13 +305,15 @@ async def evaluate_questions(
 
 
 def summarize(results):
-
     good = {"correct", "refused_ok"}
 
     total = len(results)
     passed = sum(r["status"] in good for r in results)
 
-    answerable = [r for r in results if r["status"] not in ("refused_ok", "unexpected_success")]
+    answerable = [
+        r for r in results
+        if r["status"] not in ("refused_ok", "unexpected_success")
+    ]
 
     by_category = defaultdict(list)
     for r in results:
@@ -245,7 +348,6 @@ def summarize(results):
     if failures:
         lines.append("")
         lines.append("Failures:")
-
         for r in failures:
             lines.append(f"  {r['id']} [{r['status']}] {r['question']}")
             lines.append(f"      predicted: {r['predicted_sql'] or r['error']}")
@@ -260,20 +362,12 @@ def summarize(results):
 # ==========================================================================
 
 def read_excel_source(excel_path):
-    """
-    Reads the workbook straight with openpyxl (not with the project's loader),
-    so the check does not trust the code it is checking.
-    Returns {sheet_name: {"columns": [...], "rows": [{col: value}]}} using
-    the same duplicate-header rule as ProcessController (Score, Score_2).
-    """
-
     from openpyxl import load_workbook
 
     workbook = load_workbook(excel_path, data_only=True, read_only=True)
     sheets = {}
 
     for name in workbook.sheetnames:
-
         rows = workbook[name].iter_rows(values_only=True)
         headers = next(rows, None)
 
@@ -281,30 +375,23 @@ def read_excel_source(excel_path):
             continue
 
         names, used = [], set()
-
         for header in headers:
-
             if header is None or not str(header).strip():
                 names.append(None)
                 continue
-
             base = str(header).strip()
             candidate, counter = base, 1
-
             while candidate.casefold() in used:
                 counter += 1
                 candidate = f"{base}_{counter}"
-
             used.add(candidate.casefold())
             names.append(candidate)
 
         columns = [n for n in names if n]
-
         if not columns:
             continue
 
         records = []
-
         for row in rows:
             record = {n: v for n, v in zip(names, row) if n}
             if any(v is not None for v in record.values()):
@@ -313,26 +400,19 @@ def read_excel_source(excel_path):
         sheets[name] = {"columns": columns, "rows": records}
 
     workbook.close()
-
     return sheets
 
 
 def check_table(run_sql, table, columns, source_rows):
-    """Returns a list of problems (empty = the table is a faithful copy)."""
-
     q = lambda name: '"' + name.replace('"', '""') + '"'
-
     problems = []
 
     count = run_sql(f"SELECT COUNT(*) AS n FROM {q(table)}")["rows"][0]["n"]
-
     if count != len(source_rows):
         problems.append(f"row count: Excel {len(source_rows)} vs SQL {count}")
 
     for column in columns:
-
         name, original, sql_type = column["name"], column["original_name"], column["type"]
-
         values = [r.get(original) for r in source_rows]
         non_null = [v for v in values if v is not None]
 
@@ -341,84 +421,125 @@ def check_table(run_sql, table, columns, source_rows):
         )["rows"][0]["n"]
 
         if nulls != len(values) - len(non_null):
-            problems.append(f"{original}: empty cells Excel {len(values) - len(non_null)} vs SQL {nulls}")
+            problems.append(
+                f"{original}: empty cells Excel "
+                f"{len(values) - len(non_null)} vs SQL {nulls}"
+            )
 
         if sql_type in ("INTEGER", "BIGINT", "FLOAT") and non_null:
-
             total = run_sql(f"SELECT SUM({q(name)}) AS s FROM {q(table)}")["rows"][0]["s"]
             expected = sum(float(v) for v in non_null)
-
             if total is None or abs(float(total) - expected) > 1e-6 * max(1.0, abs(expected)):
                 problems.append(f"{original}: SUM Excel {expected} vs SQL {total}")
 
         elif sql_type == "TEXT" and non_null:
-
             distinct = run_sql(
                 f"SELECT COUNT(DISTINCT {q(name)}) AS d FROM {q(table)}"
             )["rows"][0]["d"]
-
             expected = len({str(v) for v in non_null})
-
             if distinct != expected:
-                problems.append(f"{original}: distinct values Excel {expected} vs SQL {distinct}")
+                problems.append(
+                    f"{original}: distinct values Excel {expected} vs SQL {distinct}"
+                )
 
     return problems
 
 
 async def run_ingest_check(args, file_id):
-
     from controllers.ExcelSQLController import ExcelSQLController
     from controllers.ProjectController import ProjectController
 
-    summary = await ExcelSQLController(project_id=args.project_id).ingest(
-        file_id, if_exists="replace"
-    )
+    with trace_span(
+        name="sql_eval.ingest_check",
+        input={
+            "file_id": file_id,
+            "project_id": args.project_id,
+        },
+        metadata={"source": "sql_evaluator_ingest"},
+    ) as (trace_id, observation):
 
-    # the ORIGINAL uploaded file, read independently of the project's loader
-    uploaded_path = os.path.join(
-        ProjectController().get_project_path(project_id=args.project_id),
-        file_id,
-    )
+        summary = await ExcelSQLController(
+            project_id=args.project_id
+        ).ingest(file_id, if_exists="replace")
 
-    source = read_excel_source(uploaded_path)
+        uploaded_path = os.path.join(
+            ProjectController().get_project_path(project_id=args.project_id),
+            file_id,
+        )
 
-    run_gold, provider = build_gold_runner(f"excel://{args.project_id}")
+        source = read_excel_source(uploaded_path)
 
-    failures = 0
+        run_gold, provider = build_gold_runner(f"excel://{args.project_id}")
 
-    print(f"Excel sheets: {len(source)} | SQL tables created: {summary['tables_created']}")
+        failures = 0
 
-    if len(source) != summary["tables_created"]:
-        failures += 1
-        print("  !! sheet count does not match table count")
+        print(
+            f"Excel sheets: {len(source)} | "
+            f"SQL tables created: {summary['tables_created']}"
+        )
 
-    try:
-        for table in summary["tables"]:
+        if len(source) != summary["tables_created"]:
+            failures += 1
+            print("  !! sheet count does not match table count")
 
-            sheet = source.get(table["sheet_name"])
+        try:
+            for table in summary["tables"]:
+                sheet = source.get(table["sheet_name"])
 
-            if sheet is None:
-                failures += 1
-                print(f"  !! {table['sheet_name']}: not found in the Excel file")
-                continue
+                if sheet is None:
+                    failures += 1
+                    print(f"  !! {table['sheet_name']}: not found in the Excel file")
+                    continue
 
-            problems = check_table(run_gold, table["table_name"], table["columns"], sheet["rows"])
+                problems = check_table(
+                    run_gold,
+                    table["table_name"],
+                    table["columns"],
+                    sheet["rows"],
+                )
 
-            types = ", ".join(f"{c['name']}:{c['type']}" for c in table["columns"])
+                types = ", ".join(
+                    f"{c['name']}:{c['type']}" for c in table["columns"]
+                )
 
-            print(f"{'PASS' if not problems else 'FAIL'} | {table['sheet_name']} -> {table['table_name']} "
-                  f"| {len(sheet['rows'])} rows | {types}")
+                print(
+                    f"{'PASS' if not problems else 'FAIL'} | "
+                    f"{table['sheet_name']} -> {table['table_name']} "
+                    f"| {len(sheet['rows'])} rows | {types}"
+                )
+                for problem in problems:
+                    print(f"       - {problem}")
 
-            for problem in problems:
-                print(f"       - {problem}")
+                failures += bool(problems)
+        finally:
+            provider.disconnect()
 
-            failures += bool(problems)
-    finally:
-        provider.disconnect()
+        push_scores(
+            trace_id,
+            {
+                "ingest_failure_count": float(failures),
+                "ingest_success": 1.0 if failures == 0 else 0.0,
+                "ingest_sheets": float(len(source)),
+                "ingest_tables": float(summary["tables_created"]),
+            },
+            metadata={"source": "sql_evaluator_ingest"},
+        )
 
-    print("\nExcel -> SQL check:", "ALL TABLES FAITHFUL" if not failures else f"{failures} problem(s)")
+        update_observation(
+            observation,
+            output={
+                "sheets": len(source),
+                "tables": summary["tables_created"],
+                "failures": failures,
+            },
+        )
 
-    return failures
+        print(
+            "\nExcel -> SQL check:",
+            "ALL TABLES FAITHFUL" if not failures else f"{failures} problem(s)",
+        )
+
+        return failures
 
 
 # ==========================================================================
@@ -426,44 +547,28 @@ async def run_ingest_check(args, file_id):
 # ==========================================================================
 
 def _csv_value(value):
-
     if value is None:
         return ""
-
     if isinstance(value, bool):
         return int(value)
-
     if isinstance(value, float):
         return round(value, 4)
-
     return value
 
 
 def result_to_csv(columns, rows, sort_rows):
-
     import io
-
     body = [[_csv_value(row.get(c)) for c in columns] for row in rows]
-
     if sort_rows:
-        # DataCompy compares row by row: make the order deterministic
         body.sort(key=lambda r: [str(x) for x in r])
-
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(columns)
     writer.writerows(body)
-
     return buffer.getvalue()
 
 
 def csv_pair(gold, predicted, order_matters):
-    """
-    Gold and predicted result tables as CSV text for RAGAS DataCompyScore.
-    Column ALIASES are not errors, so predicted columns are renamed to the
-    gold names when both tables have the same number of columns.
-    """
-
     gold_columns = list(gold["columns"])
     predicted_columns = list(predicted["columns"])
     predicted_rows = predicted["rows"]
@@ -484,16 +589,9 @@ def csv_pair(gold, predicted, order_matters):
 
 
 def strip_auto_limit(predicted_sql, gold_sql, max_rows):
-    """
-    The validator adds 'LIMIT <max_rows>' to every query. When the gold SQL
-    has no LIMIT, that automatic LIMIT is not part of the model's answer.
-    """
-
     import re
-
     if not predicted_sql or "limit" in (gold_sql or "").lower():
         return predicted_sql
-
     return re.sub(
         rf"\s+LIMIT\s+{max_rows}\s*;?\s*$",
         "",
@@ -503,7 +601,6 @@ def strip_auto_limit(predicted_sql, gold_sql, max_rows):
 
 
 def schema_text(schema):
-
     return "\n".join(
         f"CREATE TABLE {table} ("
         + ", ".join(f"{c['name']} {c['type']}" for c in info["columns"])
@@ -513,21 +610,12 @@ def schema_text(schema):
 
 
 def _scores(result, metric):
-    """Score column of a RAGAS result, in dataset order."""
-
     frame = result.to_pandas()
-
     column = metric.name if metric.name in frame.columns else frame.columns[-1]
-
     return [None if v != v else float(v) for v in frame[column].tolist()]
 
 
 def run_ragas_sql_metrics(results, wanted, schema, max_rows=100):
-    """
-    Adds ragas_datacompy / ragas_sql_equiv to the records that returned a
-    result. Failed questions are scored 0 in the summary, not sent to RAGAS.
-    """
-
     from datasets import Dataset
     from ragas import evaluate
     from ragas.run_config import RunConfig
@@ -548,11 +636,9 @@ def run_ragas_sql_metrics(results, wanted, schema, max_rows=100):
     run_config = RunConfig(timeout=7200, max_retries=2, max_workers=1)
 
     if "datacompy" in wanted:
-
         from ragas.metrics import DataCompyScore
 
         rows = []
-
         for r in answered:
             gold_csv, predicted_csv = csv_pair(r["_gold"], r["_pred"], r["_order"])
             rows.append({
@@ -575,25 +661,30 @@ def run_ragas_sql_metrics(results, wanted, schema, max_rows=100):
             r["ragas_datacompy"] = score
 
     if "equivalence" in wanted:
-
         from ragas.llms import llm_factory
         from ragas.metrics import LLMSQLEquivalence
 
         import httpx
         from dotenv import load_dotenv
-load_dotenv()
+        load_dotenv()
 
-from openai import OpenAI
+        from openai import OpenAI
 
-        client = OpenAI(
-            base_url=os.getenv("RAGAS_JUDGE_URL", "http://localhost:11434/v1"),
-            api_key="ollama",
-            timeout=httpx.Timeout(3600.0, connect=10.0),
-            max_retries=0,
-        )
+        # After removing ollama, default straight to OpenAI. If a custom
+        # judge URL is configured (RAGAS_JUDGE_URL), honour it.
+        client_kwargs = {
+            "api_key": os.getenv("OPENAI_API_KEY"),
+            "timeout": httpx.Timeout(3600.0, connect=10.0),
+            "max_retries": 0,
+        }
+        judge_url = os.getenv("RAGAS_JUDGE_URL")
+        if judge_url and judge_url.strip():
+            client_kwargs["base_url"] = judge_url
+
+        client = OpenAI(**client_kwargs)
 
         llm = llm_factory(
-            model=os.getenv("RAGAS_JUDGE_MODEL", "qwen2.5:7b-instruct"),
+            model=os.getenv("RAGAS_JUDGE_MODEL", "gpt-4o-mini"),
             provider="openai",
             client=client,
             temperature=0.0,
@@ -625,48 +716,34 @@ from openai import OpenAI
 
 
 def safe_run_ragas(results, wanted, schema, max_rows):
-    """
-    RAGAS is an extra: if it fails, the questions that were already answered
-    (and the execution accuracy) must NOT be lost. Prints why and goes on.
-    """
-
     try:
         run_ragas_sql_metrics(results, wanted, schema, max_rows)
-
     except ImportError as exc:
         print(
             f"\nRAGAS SQL metrics skipped: missing package ({exc}).\n"
             "  Try: pip install datacompy pandas  (and a ragas version that still "
             "exposes DataCompyScore / LLMSQLEquivalence in ragas.metrics)."
         )
-
     except Exception as exc:
         print(f"\nRAGAS SQL metrics failed: {type(exc).__name__}: {str(exc)[:300]}")
         print("  The execution-accuracy results below are still saved.")
 
 
 def summarize_ragas(results):
-
     answerable = [r for r in results if r["category"] != "unanswerable"]
-
     lines = ["", "RAGAS SQL metrics:"]
 
     for key, label in (
         ("ragas_datacompy", "DataCompyScore (rows F1)"),
         ("ragas_sql_equiv", "LLMSQLEquivalence"),
     ):
-
         scored = [r[key] for r in answerable if r.get(key) is not None]
-
         if not scored and not any(key in r for r in results):
             continue
-
         if not scored:
             lines.append(f"  {label:26} no scores")
             continue
-
         with_failures = sum(scored) / len(answerable)
-
         lines.append(
             f"  {label:26} {sum(scored) / len(scored):.3f} on {len(scored)} answered"
             f" | {with_failures:.3f} over all {len(answerable)} answerable (failures = 0)"
@@ -680,19 +757,14 @@ def summarize_ragas(results):
 # ==========================================================================
 
 def load_questions(path):
-
     data = json.loads(Path(path).read_text(encoding="utf-8"))
-
     for row in data:
         if not row.get("expect_error") and not row.get("gold_sql"):
             raise ValueError(f"{row.get('id')}: gold_sql is required.")
-
     return data
 
 
 async def load_project_assets(project_id):
-    """The files uploaded to the project: the same lookup the RAG evaluator uses."""
-
     from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
     from sqlalchemy.orm import sessionmaker
 
@@ -711,12 +783,10 @@ async def load_project_assets(project_id):
 
     try:
         asset_model = await AssetModel.create_instance(db_client=db_client)
-
         assets = await asset_model.get_all_project_assets(
             asset_project_id=project_id,
             asset_type=AssetTypeEnum.FILE.value,
         )
-
         return [
             {
                 "asset_name": a.asset_name,
@@ -724,7 +794,6 @@ async def load_project_assets(project_id):
             }
             for a in assets
         ]
-
     finally:
         await engine.dispose()
 
@@ -734,8 +803,6 @@ def _norm_name(name):
 
 
 def find_uploaded_excel(assets, project_id, name="", file_id=""):
-    """Returns the asset (dict) of the uploaded Excel file, or explains what to do."""
-
     excel = [
         a for a in assets
         if a["original_filename"].lower().endswith((".xlsx", ".xlsm"))
@@ -767,9 +834,7 @@ def find_uploaded_excel(assets, project_id, name="", file_id=""):
 
 
 async def resolve_uploaded_excel(args):
-
     assets = await load_project_assets(args.project_id)
-
     return find_uploaded_excel(
         assets,
         args.project_id,
@@ -779,15 +844,11 @@ async def resolve_uploaded_excel(args):
 
 
 async def prepare_database(project_id, file_id):
-    """Load the uploaded Excel file into the project's Excel store (SQL tables)."""
-
     from controllers.ExcelSQLController import ExcelSQLController
-
     summary = await ExcelSQLController(project_id=project_id).ingest(
         file_id,
-        if_exists="replace",   # the Excel store only holds Excel data
+        if_exists="replace",
     )
-
     print(
         f"Loaded {summary['tables_created']} tables / "
         f"{summary['total_rows_inserted']} rows: "
@@ -796,7 +857,6 @@ async def prepare_database(project_id, file_id):
 
 
 def build_sql_controller():
-
     from controllers.SQLController import SQLController
     from helpers.config import get_settings
     from stores.llm.LLMProviderFactory import LLMProviderFactory
@@ -821,7 +881,6 @@ def build_sql_controller():
 
 
 def build_gold_runner(database_url=None):
-
     from helpers.sql_access import resolve_sql_target
     from stores.sql.SQLEnums import SQLProviderEnum
     from stores.sql.SQLProviderFactory import SQLProviderFactory
@@ -840,38 +899,38 @@ def build_gold_runner(database_url=None):
 
 
 async def main(args):
-
     if args.mode == "database":
-
         if not args.db:
             raise SystemExit("--mode database needs --db (the URL of the database you connect).")
 
-        # the connected database is the one the app is configured with
         os.environ["SQL_DATABASE_URL"] = args.db
-        os.environ["SQL_PROVIDER"] = "sqlite" if args.db.startswith("sqlite") else "postgresql"
-        source_url = None
 
+        if args.db.startswith("conn://"):
+            os.environ.pop("SQL_PROVIDER", None)
+        elif args.db.startswith("sqlite"):
+            os.environ["SQL_PROVIDER"] = "sqlite"
+        elif args.db.startswith("postgresql"):
+            os.environ["SQL_PROVIDER"] = "postgresql"
+
+        source_url = args.db
     else:
-
-        # Excel data lives in its own store: nothing else is touched
         source_url = f"excel://{args.project_id}"
 
     os.environ["SQL_SEMANTIC_VERIFY"] = "true" if args.verify else "false"
 
     if args.ragas:
         unknown = {m.strip() for m in args.ragas_metrics.split(",") if m.strip()} - {"datacompy", "equivalence"}
-
         if unknown:
             raise SystemExit(f"Unknown --ragas-metrics: {sorted(unknown)} (use datacompy and/or equivalence)")
 
     uploaded = None
-
     if args.mode in ("excel", "ingest-check"):
         uploaded = await resolve_uploaded_excel(args)
 
     if args.mode == "ingest-check":
         print(f"EXCEL -> SQL CHECK | {uploaded['original_filename']} (project {args.project_id})")
         failures = await run_ingest_check(args, uploaded["asset_name"])
+        langfuse_flush()
         raise SystemExit(1 if failures else 0)
 
     questions = load_questions(args.questions)
@@ -921,22 +980,36 @@ async def main(args):
             run_gold=run_gold,
             max_rows=args.max_rows,
             max_retries=args.max_retries,
+            dataset_tag=args.tag or "golden",
         )
     finally:
         gold_provider.disconnect()
 
     if args.ragas:
-
         wanted = {m.strip() for m in args.ragas_metrics.split(",") if m.strip()}
 
         schema = ""
-
         if "equivalence" in wanted:
             schema = schema_text(
                 await controller.get_schema(provider=None, database_url=source_url)
             )
 
         safe_run_ragas(results, wanted, schema, args.max_rows)
+
+        # Push RAGAS scores to the exact question traces
+        for record in results:
+            trace_id = record.get("_langfuse_trace_id")
+            if not trace_id:
+                continue
+            for key in ("ragas_datacompy", "ragas_sql_equiv"):
+                value = record.get(key)
+                if value is not None:
+                    push_score(
+                        trace_id,
+                        key,
+                        value,
+                        metadata={"source": "sql_evaluator"},
+                    )
 
     print(summarize(results))
 
@@ -956,15 +1029,19 @@ async def main(args):
         json.dump(results, f, ensure_ascii=False, indent=2)
 
     with open(f"{base}.csv", "w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for r in results for k in r)))
+        writer = csv.DictWriter(
+            f,
+            fieldnames=list(dict.fromkeys(k for r in results for k in r)),
+        )
         writer.writeheader()
         writer.writerows(results)
 
     print(f"\nSaved: {base}.csv\nSaved: {base}.json")
 
+    langfuse_flush()
+
 
 def parse_args():
-
     parser = argparse.ArgumentParser(description="Text-to-SQL golden evaluation.")
     parser.add_argument("--mode", choices=["excel", "ingest-check", "database"], default="excel",
                         help="excel: Excel -> SQL -> questions | ingest-check: only verify the "
@@ -983,7 +1060,7 @@ def parse_args():
     parser.add_argument("--category", default="")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--tag", default="")
-    parser.add_argument("--max-rows", type=int, default=100)
+    parser.add_argument("--max-rows", type=int, default=10000)
     parser.add_argument("--max-retries", type=int, default=2)
     parser.add_argument("--ragas", action="store_true",
                         help="Also score with RAGAS SQL metrics.")

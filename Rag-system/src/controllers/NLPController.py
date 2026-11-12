@@ -10,6 +10,7 @@ from .ProcessController import ProcessController
 import os
 import base64
 
+
 class NLPController(BaseController):
 
     def __init__(self, vectordb_client, generation_client, 
@@ -203,6 +204,7 @@ class NLPController(BaseController):
             return reranked
             
         return final_docs[:settings.FINAL_CONTEXTS]
+        
     async def expand_neighbors(self, retrieved_documents, db_client):
         settings = get_settings()
         window = getattr(settings, "NEIGHBOR_WINDOW", 1)
@@ -262,6 +264,7 @@ class NLPController(BaseController):
                 add(n)
 
         return expanded    
+        
     def merge_consecutive_chunks(self, docs):
         by_id = {d.chunk_id: d for d in docs}
         pos = {d.chunk_id: i for i, d in enumerate(docs)}
@@ -944,62 +947,13 @@ class NLPController(BaseController):
         )
 
         # ============================================================
-        # 5. System prompt
+        # 5. System prompt (Now loaded from templates)
         # ============================================================
 
-        system_prompt = """
-    You are an AI assistant answering questions using retrieved
-    documents from a multimodal RAG system.
-
-    Rules:
-
-    1. Answer only using the provided context.
-
-    2. Retrieved chunks may be consecutive parts of the same
-    document, paragraph, sentence, or text block.
-
-    3. Chunks from the same source file are intentionally grouped
-    together. Read them as a continuous document when appropriate.
-
-    4. If a sentence starts in one chunk and continues in another
-    chunk, combine the chunks to understand the complete sentence.
-
-    5. OCR text may contain minor recognition errors.
-    If the intended wording is obvious from the surrounding
-    context, you may normalize obvious OCR errors.
-
-    6. Do not invent information that is not supported by the
-    provided context.
-
-    7. For questions asking for text, names, numbers, dates,
-    qualifications, or document facts, use the OCR/retrieved
-    text as the primary source.
-
-    8. Visual grounding is only for determining where something
-    appears in an image.
-
-    9. If the user asks where an element appears and visual
-    grounding provides a position or bounding box, use that
-    information.
-
-    10. Do not mention:
-        - embeddings
-        - vector databases
-        - chunks
-        - similarity scores
-        - retrieval
-        - VLM
-        - internal processing
-
-    11. Answer in the same language as the user's question.
-
-    12. Be concise and direct.
-
-    13. If the requested information genuinely cannot be found
-        in the provided context, say:
-
-        "The answer is not available in the provided documents."
-    """
+        system_prompt = self.template_parser.get(
+            "rag",
+            "multimodal_system_prompt"
+        )
 
         # ============================================================
         # 6. User prompt
@@ -1047,6 +1001,7 @@ class NLPController(BaseController):
             )
 
             return None
+
     async def answer_rag_question(
     self,
     project: Project,

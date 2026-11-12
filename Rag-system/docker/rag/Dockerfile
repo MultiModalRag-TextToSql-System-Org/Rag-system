@@ -27,8 +27,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # ---------- Python dependencies ----------
 COPY src/requirements.txt .
-RUN uv pip install -r requirements.txt --system
 
+# Install CPU-only PyTorch (avoid NVIDIA CUDA dependencies)
+RUN uv pip install --system torch \
+    --index-url https://download.pytorch.org/whl/cpu
+
+# Install remaining Python dependencies
+RUN uv pip install --system -r requirements.txt
 # ---------- Application code ----------
 COPY src/ .
 

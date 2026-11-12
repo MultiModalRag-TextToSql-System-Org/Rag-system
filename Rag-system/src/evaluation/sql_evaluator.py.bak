@@ -51,6 +51,13 @@ evaluator finds it by its original file name (--excel-name, or --file-id),
 loads it into the project's Excel store (database_url excel://<project_id>)
 and asks the questions. The database in .env, the connected databases and
 the vector database are never touched.
+
+LANGFUSE TRACING:
+    If LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY are set, every question is
+    sent to Langfuse as one trace (input=question, output=SQL/status,
+    metadata=category/attempts/verified/gold_sql/rows/error). RAGAS scores
+    are added as separate traces. Set LANGFUSE_TRACING=false or leave the
+    keys empty to disable.
 """
 
 import argparse
@@ -70,6 +77,152 @@ DEFAULT_EXCEL_NAME = "sql_demo.xlsx"   # original name of the uploaded file
 RESULTS_DIR = EVAL_DIR / "results"
 
 DEFAULT_PROJECT_ID = 1   # same project the RAG evaluation uses
+
+
+# ==========================================================================
+# Langfuse tracing (optional)
+# ==========================================================================
+
+_langfuse_client = None
+_langfuse_checked = False
+
+
+def get_langfuse():
+    """Lazily build the Langfuse client from .env. Returns None if disabled."""
+
+    global _langfuse_client, _langfuse_checked
+
+    if _langfuse_checked:
+        return _langfuse_client
+
+    _langfuse_checked = True
+
+    if os.getenv("LANGFUSE_TRACING", "").lower() in ("false", "0", "no"):
+        return None
+
+    try:
+        from langfuse import Langfuse
+    except ImportError:
+        print("[langfuse] not installed — tracing disabled.")
+        return None
+
+    # Load .env explicitly: this file runs as a standalone script, so
+    # pydantic-settings inside the app is not guaranteed to run first.
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv()
+    except ImportError:
+        pass
+
+    public_key = os.getenv("LANGFUSE_PUBLIC_KEY")
+    secret_key = os.getenv("LANGFUSE_SECRET_KEY")
+    base_url = os.getenv("LANGFUSE_BASE_URL", "https://cloud.langfuse.com")
+
+    if not public_key or not secret_key:
+        print("[langfuse] keys not set — tracing disabled.")
+        return None
+
+    try:
+        _langfuse_client = Langfuse(
+            public_key=public_key,
+            secret_key=secret_key,
+            host=base_url,
+        )
+        print(f"[langfuse] tracing enabled → {base_url}")
+        return _langfuse_client
+    except Exception as exc:
+        print(f"[langfuse] init failed ({exc}) — tracing disabled.")
+        return None
+
+
+def langfuse_flush():
+    """Push any buffered traces before the process exits."""
+
+    client = get_langfuse()
+    if client is None:
+        return
+    try:
+        client.flush()
+    except Exception:
+        pass
+
+
+def langfuse_trace(record, mode, tag, source):
+    """Send one question record to Langfuse. No-op when tracing is off."""
+
+    client = get_langfuse()
+    if client is None:
+        return
+
+    try:
+        client.trace(
+            name="sql-eval",
+            input={"question": record["question"]},
+            output={
+                "status": record["status"],
+                "sql": record.get("predicted_sql"),
+                "error": record.get("error") or None,
+            },
+            metadata={
+                "id": record["id"],
+                "category": record["category"],
+                "mode": mode,
+                "tag": tag,
+                "source": source,
+                "gold_sql": record.get("gold_sql"),
+                "attempts": record.get("attempts"),
+                "verified": record.get("verified"),
+                "gold_rows": record.get("gold_rows"),
+                "predicted_rows": record.get("predicted_rows"),
+                "seconds": record.get("seconds"),
+                "status": record.get("status"),
+                "error": record.get("error") or None,
+            },
+            tags=["sql", mode] + ([tag] if tag else []),
+        )
+    except Exception:
+        pass
+
+
+def _langfuse_ragas(metric_name, records):
+    """One Langfuse trace per RAGAS metric run (scores attached)."""
+
+    client = get_langfuse()
+    if client is None:
+        return
+
+    key = "ragas_datacompy" if metric_name == "datacompy" else "ragas_sql_equiv"
+
+    try:
+        trace = client.trace(
+            name=f"sql-eval-ragas-{metric_name}",
+            input={"n": len(records)},
+            output={
+                "scores": [
+                    {"id": r["id"], "score": r.get(key)}
+                    for r in records
+                ]
+            },
+            metadata={"metric": metric_name},
+            tags=["sql", "ragas", metric_name],
+        )
+
+        for r in records:
+            value = r.get(key)
+            if value is None:
+                continue
+            try:
+                client.score(
+                    trace_id=trace.id,
+                    name=f"ragas_{metric_name}",
+                    value=float(value),
+                    comment=r["id"],
+                )
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 # ==========================================================================
@@ -121,6 +274,9 @@ async def evaluate_questions(
     run_gold,
     max_rows=100,
     max_retries=2,
+    mode="",
+    tag="",
+    source="",
 ):
     """
     ask(question, max_rows, max_retries) -> dict returned by SQLController.query
@@ -197,6 +353,8 @@ async def evaluate_questions(
             f"    {record['status']} | attempts={record['attempts']} | "
             f"{record['seconds']}s | {(record['predicted_sql'] or record['error'])[:110]}"
         )
+
+        langfuse_trace(record, mode, tag, source)
 
         results.append(record)
 
@@ -574,13 +732,19 @@ def run_ragas_sql_metrics(results, wanted, schema, max_rows=100):
         for r, score in zip(answered, _scores(result, metric)):
             r["ragas_datacompy"] = score
 
+        _langfuse_ragas("datacompy", answered)
+
     if "equivalence" in wanted:
 
         from ragas.llms import llm_factory
         from ragas.metrics import LLMSQLEquivalence
 
         import httpx
-        from openai import OpenAI
+        from dotenv import load_dotenv
+        load_dotenv()
+
+        # langfuse.openai auto-instruments every LLM call
+        from langfuse.openai import OpenAI
 
         client = OpenAI(
             base_url=os.getenv("RAGAS_JUDGE_URL", "http://localhost:11434/v1"),
@@ -619,6 +783,8 @@ def run_ragas_sql_metrics(results, wanted, schema, max_rows=100):
 
         for r, score in zip(answered, _scores(result, metric)):
             r["ragas_sql_equiv"] = score
+
+        _langfuse_ragas("equivalence", answered)
 
 
 def safe_run_ragas(results, wanted, schema, max_rows):
@@ -918,6 +1084,9 @@ async def main(args):
             run_gold=run_gold,
             max_rows=args.max_rows,
             max_retries=args.max_retries,
+            mode=args.mode,
+            tag=args.tag,
+            source=source_url or (args.db or ""),
         )
     finally:
         gold_provider.disconnect()
@@ -945,6 +1114,8 @@ async def main(args):
         {k: v for k, v in r.items() if not k.startswith("_")}
         for r in results
     ]
+
+    langfuse_flush()
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     base = RESULTS_DIR / f"sql_{args.tag or 'golden'}_{datetime.now():%Y%m%d_%H%M%S}"

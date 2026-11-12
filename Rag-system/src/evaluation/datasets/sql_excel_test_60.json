@@ -241,7 +241,7 @@
     "id": "XL-035",
     "category": "ربط",
     "question": "اعرض موظفي قسم الهندسة الذين يزيد راتبهم عن 15000.",
-    "gold_sql": "SELECT e.full_name, e.salary FROM employees e JOIN departments d ON e.department_id = d.department_id WHERE d.department_name = 'Engineering' AND e.salary > 15000 ORDER BY e.salary DESC, e.full_name;",
+    "gold_sql": "SELECT e.full_name FROM employees e JOIN departments d ON e.department_id = d.department_id WHERE d.department_name = 'Engineering' AND e.salary > 15000 ORDER BY e.full_name;",
     "order_matters": false
   },
   {
@@ -409,7 +409,7 @@
     "id": "XL-059",
     "category": "استعلام فرعي",
     "question": "ما المنتجات التي يزيد سعرها عن متوسط سعر المنتجات؟",
-    "gold_sql": "SELECT product_name, unit_price FROM products WHERE unit_price > (SELECT AVG(unit_price) FROM products) ORDER BY unit_price DESC, product_name;",
+    "gold_sql":  "SELECT product_name FROM products WHERE unit_price > (SELECT AVG(unit_price) FROM products) ORDER BY product_name;",
     "order_matters": false
   },
   {

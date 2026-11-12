@@ -96,6 +96,7 @@ class SQLValidator:
         self._validate_functions(root)
         self._validate_joins(root)
         self._validate_tables(root, schema)
+        self._validate_id_aggregates(root, schema)
         self._validate_columns(root, schema, dialect)
 
         root = self._apply_limit(root, max_rows)
@@ -231,9 +232,66 @@ class SQLValidator:
             if not has_condition and not is_natural:
                 raise SQLValidationError(
                     "Every JOIN needs an ON or USING condition. "
-                    "Cartesian products and comma joins are not allowed."
+                    "Cartesian products and comma joins are not allowed. "
+                    "For percentages/ratios use "
+                    "SUM(CASE WHEN ... THEN 1 ELSE 0 END) / COUNT(*) "
+                    "on a single table instead of joining subqueries."
                 )
 
+    @staticmethod
+    def _join_hint(columns, used_tables, column_name, owners):
+        """Shortest chain of joins (via shared *_id columns) from the tables the
+        query already uses to a table that owns the missing column."""
+        from collections import deque
+
+        def ids(names):
+            return {n.lower() for n in names
+                    if n.lower() == "id" or n.lower().endswith("_id")}
+
+        keys = {t: ids(names) for t, names in columns.items()}
+        owner_set = {o for o in owners}
+        starts = [t for t in columns if t.lower() in used_tables and t not in owner_set]
+        if not starts:
+            return ""
+
+        queue = deque((t, []) for t in starts)
+        seen = set(starts)
+        while queue:
+            table, path = queue.popleft()
+            if table in owner_set and path:
+                return (
+                    " Join path: "
+                    + " JOIN ".join([path[0][0]] + [f"{b} ON {cond}" for _, b, cond in path])
+                    + f" (then use {table}.{column_name})."
+                )
+            for other in columns:
+                if other in seen:
+                    continue
+                shared = keys[table] & keys[other]
+                if shared:
+                    col = sorted(shared)[0]
+                    seen.add(other)
+                    queue.append((other, path + [(table, other, f"{table}.{col} = {other}.{col}")]))
+        return ""
+
+    @staticmethod
+    def _validate_id_aggregates(root, schema) -> None:
+
+        pk_names = {
+            column["name"].lower()
+            for info in schema.values()
+            for column in (info or {}).get("columns", [])
+            if column.get("primary_key")
+        }
+
+        for node in root.find_all(exp.Sum, exp.Avg):
+            for column in node.find_all(exp.Column):
+                name = column.name.lower()
+                if name == "id" or name.endswith("_id") or name in pk_names:
+                    raise SQLValidationError(
+                        f"{type(node).__name__.upper()}({column.name}) is meaningless: "
+                        f"{column.name} is an identifier. To count rows use COUNT(*)."
+                    )
     # ------------------------------------------------------------------
     # Tables / columns
     # ------------------------------------------------------------------
@@ -319,8 +377,24 @@ class SQLValidator:
                 if table.lower() in used
             )
 
+            missing = re.search(r"Column '([^']+)'", str(exc))
+            where = ""
+            if missing:
+                owners = [
+                    table for table, names in columns.items()
+                    if missing.group(1).lower() in {n.lower() for n in names}
+                ]
+                if owners:
+                    where = (
+                        f" The column '{missing.group(1)}' exists in: "
+                        f"{', '.join(owners)}. JOIN one of these tables "
+                        f"(do not select it from a table that lacks it)."
+                        + self._join_hint(columns, used, missing.group(1), owners)
+                    )
+
             raise SQLValidationError(
                 f"{str(exc).splitlines()[0]}."
+                + where
                 + (f" Available columns: {hint}." if hint else "")
             )
 

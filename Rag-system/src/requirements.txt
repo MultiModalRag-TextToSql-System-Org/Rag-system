@@ -39,3 +39,5 @@ fastapi-health==0.4.0
 langfuse==5.1.0
 gunicorn==26.2.0
 py-spy==0.4.3
+locust==2.47.0
+paddleocr==3.7.0

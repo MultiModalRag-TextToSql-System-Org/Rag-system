@@ -18,17 +18,11 @@ services:
     depends_on:
       pgvector:
         condition: service_healthy
-      ollama:
-        condition: service_healthy
-      ollama-pull:
-        condition: service_completed_successfully
     env_file:
       - ./env/.env.app
     environment:
       POSTGRES_HOST: pgvector
       POSTGRES_PORT: 5432
-      OPENAI_API_URL: http://ollama:11434/v1/
-      OLLAMA_API_URL: http://ollama:11434/v1/
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/').read()"]
       interval: 30s
@@ -37,7 +31,7 @@ services:
       start_period: 120s
 
   # ============================================================
-  # Frontend (React + nginx) — service منفصل
+  # Frontend (React + nginx)
   # ============================================================
   frontend:
     build:
@@ -52,43 +46,6 @@ services:
     networks:
       - backend
     restart: always
-
-  # ============================================================
-  # Ollama
-  # ============================================================
-  ollama:
-    image: ollama/ollama:latest
-    container_name: ollama
-    ports:
-      - "11434:11434"
-    volumes:
-      - ollama_data:/root/.ollama
-    networks:
-      - backend
-    restart: always
-    healthcheck:
-      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 60s
-
-  ollama-pull:
-    image: ollama/ollama:latest
-    container_name: ollama-pull
-    depends_on:
-      ollama:
-        condition: service_healthy
-    entrypoint: ["/bin/sh", "-c"]
-    command: >
-      "ollama pull qwen2.5:7b-instruct &&
-       ollama pull qwen2.5vl:3b &&
-       echo 'Models ready.'"
-    environment:
-      OLLAMA_HOST: http://ollama:11434
-    networks:
-      - backend
-    restart: "no"
 
   # ============================================================
   # pgvector
@@ -201,7 +158,6 @@ networks:
 
 volumes:
   fastapi_data:
-  ollama_data:
   pgdata:
   qdrant_data:
   prometheus_data:
