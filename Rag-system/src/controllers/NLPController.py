@@ -1021,7 +1021,8 @@ class NLPController(BaseController):
             project=project,
             text=query,
             limit=limit,
-            file_id=file_id
+            file_id=file_id,
+            db_client=db_client
         )
 
         if not retrieved_documents or len(retrieved_documents) == 0:

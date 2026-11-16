@@ -1,5 +1,7 @@
 from .BaseController import BaseController
 from .ProjectController import ProjectController
+from helpers.arabic_text import clean_arabic
+
 
 import os
 import io
@@ -1780,7 +1782,7 @@ Return only the extracted and structured document content.
             return None
         for doc in file_content:
             if doc.page_content:
-                doc.page_content = unicodedata.normalize('NFKC', doc.page_content)
+                doc.page_content = clean_arabic(doc.page_content)
 
         file_ext = (
             self.get_file_extension(
