@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { api, ApiError } from "@/lib/api";
+import { api, apiStream, ApiError } from "@/lib/api";
 import { useAuth } from "@/hooks/auth";
 import { useProject } from "@/hooks/project";
 import { useI18n } from "@/i18n";
@@ -229,11 +229,40 @@ export function ChatProvider({ children }: { children: ReactNode }) {
         }
         setSessions((prev) => prev.map(s => s.id === chatId ? { ...s, messages: [...s.messages, { id: uid(), role: "assistant", content: cleanText(answer), seconds: Math.round((Date.now() - started) / 1000) }] } : s));
       } else {
-        const result = await api<any>(`/api/v1/nlp/index/answer/${projectId}`, {
+        const msgId = uid();
+        let acc = "";
+        let streamSources: Source[] = [];
+        let shown = false;
+
+        const patchMessage = (fields: Partial<Message>) =>
+          setSessions((prev) => prev.map((s) => s.id === chatId
+            ? { ...s, messages: s.messages.map((m) => (m.id === msgId ? { ...m, ...fields } : m)) }
+            : s));
+
+        await apiStream(`/api/v1/nlp/index/answer-stream/${projectId}`, {
           body: { text: text + generalGuard, limit: 20, file_id: fileId },
           signal,
+          onEvent: (event) => {
+            if (event.type === "sources") {
+              streamSources = event.sources ?? [];
+            } else if (event.type === "token") {
+              acc += event.text;
+              if (!shown) {
+                shown = true;
+                setSessions((prev) => prev.map((s) => s.id === chatId
+                  ? { ...s, messages: [...s.messages, { id: msgId, role: "assistant", content: cleanText(acc), sources: streamSources }] }
+                  : s));
+              } else {
+                patchMessage({ content: cleanText(acc) });
+              }
+            } else if (event.type === "error") {
+              throw new Error(event.message || "Streaming failed");
+            }
+          },
         });
-        setSessions((prev) => prev.map(s => s.id === chatId ? { ...s, messages: [...s.messages, { id: uid(), role: "assistant", content: cleanText(result.answer), sources: result.sources, seconds: Math.round((Date.now() - started) / 1000) }] } : s));
+
+        if (!shown) throw new ApiError(400, "rag_answer_error", "No answer");
+        patchMessage({ seconds: Math.round((Date.now() - started) / 1000) });
       }
     } catch (error) {
       if ((error as Error).name === "AbortError") return;

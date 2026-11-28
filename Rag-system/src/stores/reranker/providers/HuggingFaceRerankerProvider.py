@@ -11,7 +11,7 @@ class HuggingFaceRerankerProvider(RerankerInterface):
     def __init__(
         self,
         default_model_id: str = "BAAI/bge-reranker-v2-m3",
-        max_length: int = 512,
+        max_length: int = 256,
     ):
         self.model_id = None
         self.client = None

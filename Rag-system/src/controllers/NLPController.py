@@ -1,5 +1,5 @@
 from helpers.config import get_settings
-
+import time 
 from .BaseController import BaseController
 from models.db_schemes import Project, DataChunk
 from stores.llm.LLMEnums import DocumentTypeEnum,OpenAIEnums, CoHereEnums
@@ -9,6 +9,8 @@ from models.ChunkModel import ChunkModel
 from .ProcessController import ProcessController
 import os
 import base64
+from fastapi.concurrency import run_in_threadpool
+from models.db_schemes import RetrievedDocument
 
 
 class NLPController(BaseController):
@@ -144,7 +146,11 @@ class NLPController(BaseController):
     db_client = None,
     ):
         # 1. البحث الدلالي (Semantic Search)
-        query_vector = self.embedding_client.embed_text(text=text, document_type=DocumentTypeEnum.QUERY.value)[0]
+        query_vector = (await run_in_threadpool(
+            self.embedding_client.embed_text,
+            text=text,
+            document_type=DocumentTypeEnum.QUERY.value,
+        ))[0]
         collection_name = self.create_collection_name(project_id=project.project_id)
         
         semantic_results = await self.vectordb_client.search_by_vector(
@@ -180,7 +186,6 @@ class NLPController(BaseController):
                 # لو موجود في الاتنين، بنجمع النقاط
                 fused_results[chunk.chunk_id]["score"] += score
             else:
-                # لو جديد، بنعمله نتيجة
                 doc = RetrievedDocument(
                     text=chunk.chunk_text,
                     chunk_id=chunk.chunk_id,
@@ -196,10 +201,12 @@ class NLPController(BaseController):
         # 4. تطبيق الريرنك (Reranker) على النتائج المدمجة
         settings = get_settings()
         if settings.RERANK_ENABLED:
-            reranked = self.reranker_client.rerank(
+            rerank_candidates = final_docs[:10]   # بدل 20
+            reranked = await run_in_threadpool(
+                self.reranker_client.rerank,
                 query=text,
-                documents=final_docs,
-                top_k=settings.FINAL_CONTEXTS
+                documents=rerank_candidates,
+                top_k=settings.FINAL_CONTEXTS,
             )
             return reranked
             
@@ -1002,16 +1009,136 @@ class NLPController(BaseController):
 
             return None
 
+    async def prepare_rag_answer(
+        self,
+        project: Project,
+        query: str,
+        limit: int = 10,
+        file_id: str = None,
+        db_client=None
+    ):
+        """
+        Steps 1-3 of answer_rag_question (retrieve, expand neighbors, build the
+        prompt) WITHOUT calling the LLM. Used by the streaming endpoint.
+        Returns None when nothing was retrieved.
+        """
+
+        t_start = time.perf_counter()
+
+        retrieved_documents = await self.search_vector_db_collection(
+            project=project,
+            text=query,
+            limit=limit,
+            file_id=file_id,
+            db_client=db_client
+        )
+
+        if not retrieved_documents:
+            return None
+
+        t_search = time.perf_counter()
+
+        retrieved_documents = await self.expand_neighbors(
+            retrieved_documents=retrieved_documents,
+            db_client=db_client,
+        )
+
+        system_prompt = self.template_parser.get(
+            "rag",
+            "system_prompt"
+        )
+
+        merged_texts = self.merge_consecutive_chunks(retrieved_documents)
+
+        documents_prompts = "\n".join([
+            self.template_parser.get(
+                "rag",
+                "document_prompt",
+                {
+                    "doc_num": idx + 1,
+                    "chunk_text": self.generation_client.process_text(text),
+                }
+            )
+            for idx, text in enumerate(merged_texts)
+        ])
+
+        footer_prompt = self.template_parser.get(
+            "rag",
+            "footer_prompt",
+            {
+                "query": query
+            }
+        )
+
+        chat_history = [
+            self.generation_client.construct_prompt(
+                prompt=system_prompt,
+                role=self.generation_client.enums.SYSTEM.value,
+            )
+        ]
+
+        full_prompt = "\n\n".join([
+            documents_prompts,
+            footer_prompt
+        ])
+
+        sources = []
+        seen_sources = set()
+
+        for doc in retrieved_documents:
+
+            metadata = getattr(doc, "metadata", None) or {}
+
+            file_name = (
+                metadata.get("original_filename")
+                or metadata.get("source")
+                or metadata.get("file_id")
+                or metadata.get("filename")
+            )
+
+            page = metadata.get("page")
+
+            if not file_name:
+                continue
+
+            source_key = (file_name, page)
+
+            if source_key in seen_sources:
+                continue
+
+            seen_sources.add(source_key)
+
+            sources.append({
+                "file_name": file_name,
+                "page": page
+            })
+
+        print(
+            f"[TIME] stream-prepare search+rerank={t_search - t_start:.2f}s "
+            f"total={time.perf_counter() - t_start:.2f}s | "
+            f"chunks={len(merged_texts)} prompt_chars={len(full_prompt)}",
+            flush=True,
+        )
+
+        return {
+            "full_prompt": full_prompt,
+            "chat_history": chat_history,
+            "contexts": list(merged_texts),
+            "sources": sources,
+        }
+
     async def answer_rag_question(
-    self,
-    project: Project,
-    query: str,
-    limit: int = 10,
-    return_contexts: bool = False,
-    file_id: str = None,
-    db_client = None
-):
+        self,
+        project: Project,
+        query: str,
+        limit: int = 10,
+        return_contexts: bool = False,
+        file_id: str = None,
+        db_client=None
+    ):
         answer, full_prompt, chat_history = None, None, None
+
+        t_start = time.perf_counter()
 
         # ============================================================
         # 1. Retrieve documents
@@ -1024,6 +1151,8 @@ class NLPController(BaseController):
             file_id=file_id,
             db_client=db_client
         )
+
+        t_search = time.perf_counter()
 
         if not retrieved_documents or len(retrieved_documents) == 0:
 
@@ -1043,6 +1172,7 @@ class NLPController(BaseController):
             db_client=db_client,
         )
 
+        t_neighbors = time.perf_counter()
 
         # ============================================================
         # 2. Construct LLM prompt
@@ -1091,13 +1221,30 @@ class NLPController(BaseController):
             footer_prompt
         ])
 
+        t_prompt = time.perf_counter()
+
         # ============================================================
         # 4. Generate answer
         # ============================================================
 
-        answer = self.generation_client.generate_text(
+        answer = await run_in_threadpool(
+            self.generation_client.generate_text,
             prompt=full_prompt,
-            chat_history=chat_history
+            chat_history=chat_history,
+        )
+
+        t_generate = time.perf_counter()
+
+        print(
+            f"[TIME] search+rerank={t_search - t_start:.2f}s "
+            f"neighbors={t_neighbors - t_search:.2f}s "
+            f"prompt_build={t_prompt - t_neighbors:.2f}s "
+            f"generate={t_generate - t_prompt:.2f}s "
+            f"total={t_generate - t_start:.2f}s | "
+            f"chunks={len(merged_texts)} "
+            f"prompt_chars={len(full_prompt)} "
+            f"answer_chars={len(answer) if answer else 0}",
+            flush=True,
         )
 
         # ============================================================
@@ -1113,7 +1260,6 @@ class NLPController(BaseController):
 
             for doc in retrieved_documents:
 
-               
                 # ----------------------------------------------------
                 # Source metadata
                 # ----------------------------------------------------
@@ -1155,4 +1301,4 @@ class NLPController(BaseController):
                 sources
             )
 
-        return answer, full_prompt, chat_history,
+        return answer, full_prompt, chat_history

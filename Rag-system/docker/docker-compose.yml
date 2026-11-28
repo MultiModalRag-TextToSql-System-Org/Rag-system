@@ -12,24 +12,7 @@ services:
       - "8000:8000"
     volumes:
       - fastapi_data:/app/assets
-      # DEV: الكود من جهازك مباشرة، من غير build بعد كل تعديل
-      - ../src:/app
-      # الـ bind mount بيغطي /app كله، فبنرجّع الـ alembic.ini اللي الـ Dockerfile بيحطه
-      - ./rag/alembic.ini:/app/models/db_schemes/ragsystem/alembic.ini
-      # cache لموديلات Hugging Face عشان ما تتحملش تاني مع كل recreate
-      - hf_cache:/root/.cache/huggingface
-    # DEV: worker واحد + auto-reload (الأصلي كان 4 workers من غير reload)
-    command:
-      [
-        "gunicorn", "main:app",
-        "--worker-class", "uvicorn.workers.UvicornWorker",
-        "--workers", "1",
-        "--bind", "0.0.0.0:8000",
-        "--timeout", "3600",
-        "--graceful-timeout", "30",
-        "--reload",
-        "--access-logfile", "-"
-      ]
+    # الأمر بيجي من CMD في الـ Dockerfile (من غير --reload)
     networks:
       - backend
     restart: always
@@ -180,4 +163,3 @@ volumes:
   qdrant_data:
   prometheus_data:
   grafana_data:
-  hf_cache:

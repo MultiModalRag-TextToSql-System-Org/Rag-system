@@ -1,8 +1,9 @@
 import asyncio
+import json
 from fastapi import (
     APIRouter, BackgroundTasks, HTTPException, Request, status,
 )
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from routes.schemes.nlp import PushRequest, SearchRequest, RAGEvalRequest
@@ -417,3 +418,87 @@ async def evaluate_rag_general(request: Request, project_id: int, body: RAGEvalR
         }
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+# ==========================================================================
+# RAG answer, streamed (newline-delimited JSON: sources, token..., done)
+# ==========================================================================
+
+@nlp_router.post("/index/answer-stream/{project_id}")
+async def answer_rag_stream(
+    request: Request,
+    project_id: int,
+    search_request: SearchRequest,
+):
+    project_model = await ProjectModel.create_instance(db_client=request.app.db_client)
+    project = await project_model.get_project_or_create_one(project_id=project_id)
+
+    nlp_controller = NLPController(
+        vectordb_client=request.app.vectordb_client,
+        generation_client=request.app.generation_client,
+        embedding_client=request.app.embedding_client,
+        reranker_client=request.app.reranker_client,
+        template_parser=request.app.template_parser,
+    )
+
+    try:
+        prepared = await nlp_controller.prepare_rag_answer(
+            project=project,
+            query=search_request.text,
+            limit=search_request.limit,
+            file_id=search_request.file_id,
+            db_client=request.app.db_client,
+        )
+    except Exception as e:
+        logger.exception(f"Error in answer_rag_stream (retrieval): {e}")
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={
+                "signal": ResponseSignal.RAG_ANSWER_ERROR.value,
+                "message": str(e),
+            },
+        )
+
+    if not prepared:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"signal": ResponseSignal.RAG_ANSWER_ERROR.value},
+        )
+
+    generation_client = request.app.generation_client
+
+    def line(payload: dict) -> str:
+        return json.dumps(payload, ensure_ascii=False) + "\n"
+
+    def stream():
+        started = time.perf_counter()
+        first_token = None
+
+        yield line({"type": "sources", "sources": prepared["sources"]})
+
+        try:
+            for piece in generation_client.generate_text_stream(
+                prompt=prepared["full_prompt"],
+                chat_history=prepared["chat_history"],
+            ):
+                if first_token is None:
+                    first_token = time.perf_counter() - started
+                yield line({"type": "token", "text": piece})
+
+            yield line({"type": "done"})
+
+            print(
+                f"[TIME] stream first_token={first_token if first_token is not None else -1:.2f}s "
+                f"generate_total={time.perf_counter() - started:.2f}s",
+                flush=True,
+            )
+
+        except Exception as e:
+            logger.exception(f"Error in answer_rag_stream (generation): {e}")
+            yield line({"type": "error", "message": str(e)})
+
+    return StreamingResponse(
+        stream(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

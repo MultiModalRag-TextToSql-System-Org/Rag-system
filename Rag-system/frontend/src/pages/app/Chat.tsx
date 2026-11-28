@@ -275,7 +275,7 @@ export default function Chat() {
             ),
           )
         )}
-        {loading && <Thinking multimodal={mode === "multimodal"} />}
+        {loading && messages[messages.length - 1]?.role === "user" && <Thinking multimodal={mode === "multimodal"} />}
       </div>
 
       <div className="pb-5 pt-2">

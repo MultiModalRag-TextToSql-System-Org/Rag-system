@@ -160,3 +160,71 @@ export async function api<T = unknown>(path: string, options: RequestOptions = {
 
   return (await response.json()) as T;
 }
+
+
+// ---------------------------------------------------------------------------
+// Streaming: a POST that reads a newline-delimited JSON stream (one JSON object
+// per line) and hands every object to onEvent as soon as it arrives.
+// ---------------------------------------------------------------------------
+
+export interface StreamOptions {
+  body: unknown;
+  signal?: AbortSignal;
+  onEvent: (event: any) => void;
+}
+
+export async function apiStream(path: string, { body, signal, onEvent }: StreamOptions): Promise<void> {
+  const init: RequestInit = { method: "POST", signal, body: JSON.stringify(body) };
+
+  let response = await rawFetch(path, init, true);
+
+  // an expired access token is renewed once, silently (same as api())
+  if (response.status === 401) {
+    const error = await parseError(response.clone());
+
+    if (["token_expired", "invalid_token", "missing_token"].includes(error.code) && (await refreshSession())) {
+      response = await rawFetch(path, init, true);
+    }
+
+    if (response.status === 401) {
+      session.clear();
+      onSessionLost?.();
+    }
+  }
+
+  if (!response.ok) throw await parseError(response);
+  if (!response.body) throw new ApiError(0, "network_error", "Streaming is not supported by this browser.");
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  const handleLine = (raw: string) => {
+    const text = raw.trim();
+    if (!text) return;
+
+    let event: unknown;
+    try {
+      event = JSON.parse(text);
+    } catch {
+      return; // ignore a broken line
+    }
+    onEvent(event);
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+
+    let newline = buffer.indexOf("\n");
+    while (newline >= 0) {
+      handleLine(buffer.slice(0, newline));
+      buffer = buffer.slice(newline + 1);
+      newline = buffer.indexOf("\n");
+    }
+  }
+
+  handleLine(buffer + decoder.decode());
+}

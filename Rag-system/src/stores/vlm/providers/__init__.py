@@ -1,1 +1,2 @@
 from .OllamaVLMProvider import OllamaVLMProvider
+from .OpenAIVLMProvider import OpenAIVLMProvider

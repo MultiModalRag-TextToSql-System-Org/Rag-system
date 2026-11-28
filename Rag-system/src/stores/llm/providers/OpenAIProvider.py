@@ -129,6 +129,57 @@ class OpenAIProvider(LLMInterface):
 
         return response.choices[0].message.content
 
+    def generate_text_stream(
+        self,
+        prompt: str,
+        chat_history: list = None,
+        max_output_tokens: int = None,
+        temperature: float = None
+    ):
+        """Yields the answer piece by piece (used by the streaming endpoint)."""
+
+        if not self.client:
+            raise RuntimeError("OpenAI client was not set")
+
+        if not self.generation_model_id:
+            raise RuntimeError("Generation model for OpenAI was not set")
+
+        chat_history = list(chat_history) if chat_history else []
+
+        max_output_tokens = (
+            max_output_tokens
+            if max_output_tokens is not None
+            else self.default_generation_max_output_tokens
+        )
+
+        temperature = (
+            temperature
+            if temperature is not None
+            else self.default_generation_temperature
+        )
+
+        chat_history.append(
+            self.construct_prompt(
+                prompt=prompt,
+                role=OpenAIEnums.USER.value
+            )
+        )
+
+        stream = self.client.chat.completions.create(
+            model=self.generation_model_id,
+            messages=chat_history,
+            max_tokens=max_output_tokens,
+            temperature=temperature,
+            stream=True,
+        )
+
+        for chunk in stream:
+            if not chunk.choices:
+                continue
+            piece = chunk.choices[0].delta.content
+            if piece:
+                yield piece
+
     def embed_text(
         self,
         text: Union[str, List[str]],

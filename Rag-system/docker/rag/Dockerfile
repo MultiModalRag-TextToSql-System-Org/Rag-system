@@ -29,11 +29,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY src/requirements.txt .
 
 # Install CPU-only PyTorch (avoid NVIDIA CUDA dependencies)
+# TODO: امسح السطرين دول بعد ما تتأكد إن مفيش حاجة بتستورد torch
 RUN uv pip install --system torch \
     --index-url https://download.pytorch.org/whl/cpu
 
 # Install remaining Python dependencies
 RUN uv pip install --system -r requirements.txt
+
 # ---------- Application code ----------
 COPY src/ .
 
@@ -51,7 +53,7 @@ ENTRYPOINT ["/entrypoint.sh"]
 
 CMD ["gunicorn", "main:app", \
      "--worker-class", "uvicorn.workers.UvicornWorker", \
-     "--workers", "4", \
+     "--workers", "2", \
      "--bind", "0.0.0.0:8000", \
      "--timeout", "3600", \
      "--graceful-timeout", "30", \

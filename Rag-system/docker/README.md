@@ -834,3 +834,57 @@ Avoid removing all Docker volumes globally unless you intentionally want to dele
 
 Add the project's license information here.
 ```
+
+
+
+
+
+## Docker Services & Access URLs
+
+The project runs using Docker Compose and provides the following services:
+
+| Service | Port | URL |
+|---|---:|---|
+| Frontend (React + Nginx) | 80 | http://localhost |
+| FastAPI Backend | 8000 | http://localhost:8000 |
+| Swagger API Documentation | 8000 | http://localhost:8000/docs |
+| ReDoc API Documentation | 8000 | http://localhost:8000/redoc |
+| PostgreSQL + pgvector | 5432 | localhost:5432 |
+| Qdrant Dashboard | 6333 | http://localhost:6333/dashboard |
+| Qdrant gRPC | 6334 | localhost:6334 |
+| Prometheus | 9090 | http://localhost:9090 |
+| Grafana | 3000 | http://localhost:3000 |
+| Node Exporter | 9100 | http://localhost:9100/metrics |
+| PostgreSQL Exporter | 9187 | http://localhost:9187/metrics |
+
+### Start All Services
+
+```bash
+docker compose up -d
+```
+
+### Check Services Status
+
+```bash
+docker compose ps
+```
+
+### View FastAPI Logs
+
+```bash
+docker compose logs -f fastapi
+```
+
+### Stop All Services
+
+```bash
+docker compose stop
+```
+
+### Access Main Services
+
+- **Application:** http://localhost
+- **API Documentation:** http://localhost:8000/docs
+- **Grafana Monitoring:** http://localhost:3000
+- **Prometheus Metrics:** http://localhost:9090
+- **Qdrant Dashboard:** http://localhost:6333/dashboard

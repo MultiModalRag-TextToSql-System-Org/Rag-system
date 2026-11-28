@@ -2,7 +2,6 @@ from .LLMEnums import LLMEnums
 from .providers import (
     OpenAIProvider,
     CoHereProvider,
-    HuggingFaceProvider
 )
 
 
@@ -41,13 +40,12 @@ class LLMProviderFactory:
 
         if provider == LLMEnums.HUGGINGFACE.value:
 
+            from .providers.HuggingFaceProvider import HuggingFaceProvider   # <-- الإضافة
+
             return HuggingFaceProvider(
                 api_key=(
                     self.config.HUGGINGFACE_API_KEY
-                    if hasattr(
-                        self.config,
-                        "HUGGINGFACE_API_KEY"
-                    )
+                    if hasattr(self.config, "HUGGINGFACE_API_KEY")
                     else None
                 ),
                 default_input_max_characters=
@@ -58,6 +56,4 @@ class LLMProviderFactory:
                     self.config.GENERATION_DEFAULT_TEMPERATURE
             )
 
-        raise ValueError(
-            f"Unsupported LLM provider: {provider}"
-        )
+        raise ValueError(f"Unsupported LLM provider: {provider}")

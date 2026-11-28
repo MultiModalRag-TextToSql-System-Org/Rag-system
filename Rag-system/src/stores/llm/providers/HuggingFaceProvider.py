@@ -1,6 +1,5 @@
 from ..LLMInterface import LLMInterface
 from ..LLMEnums import HuggingFaceEnums, DocumentTypeEnum
-from sentence_transformers import SentenceTransformer
 
 import logging
 from typing import List, Union
@@ -48,6 +47,7 @@ class HuggingFaceProvider(LLMInterface):
         self.embedding_size = embedding_size
 
         try:
+            from sentence_transformers import SentenceTransformer
             self.client = SentenceTransformer(
                 model_id,
                 device="cpu"
