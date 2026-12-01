@@ -78,6 +78,7 @@ export default function Databases() {
           <div className="border-b border-border px-5 py-3 text-sm font-semibold">{t("db.connections")}</div>
           {conns.isLoading && <div className="p-5"><Spinner /></div>}
           {conns.error && <div className="p-5"><Alert>{errorText(conns.error)}</Alert></div>}
+          {del.error && <div className="p-5"><Alert>{errorText(del.error)}</Alert></div>}
           {conns.data && conns.data.connections.length === 0 && <div className="p-5 text-sm text-muted">{t("db.empty")}</div>}
           {!!conns.data?.connections.length && (
             <ul className="divide-y divide-border/60">
@@ -89,7 +90,7 @@ export default function Databases() {
                     <p className="truncate text-xs text-muted" dir="ltr">{c.display || c.provider}</p>
                   </div>
                   <Badge>{c.provider}</Badge>
-                  <Button size="sm" variant="ghost" onClick={() => del.mutate(c.id)}><Trash2 className="size-4" /></Button>
+                  <Button size="sm" variant="ghost" onClick={() => { if (window.confirm("حذف الاتصال ده؟ (هيتشال من القايمة بس)")) del.mutate(c.id); }}><Trash2 className="size-4" /></Button>
                 </li>
               ))}
             </ul>

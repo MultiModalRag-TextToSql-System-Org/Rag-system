@@ -14,7 +14,7 @@ from models.AssetModel import AssetModel
 from models.db_schemes import DataChunk, Asset
 from models.enums.AssetTypeEnum import AssetTypeEnum
 from pydantic import BaseModel
-from sqlalchemy import delete, text
+from sqlalchemy import bindparam, delete, text
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -258,3 +258,136 @@ async def delete_selected_files(request: Request, project_id: int, body: DeleteF
             errors.append(f"{file_id}: {e}")
 
     return JSONResponse(content={"success": len(errors) == 0, "deleted_count": deleted_count, "errors": errors})
+
+
+
+# =========================================================
+# CLEAR DOCUMENTS
+# Deletes the uploaded documents (PDF / images / text) with their chunks and vectors.
+# KEEPS: Excel files (+ their chunks), the Excel database (assets/database/excel),
+#        SQL files (assets/database/sql) and the saved database connections.
+# =========================================================
+
+KEEP_EXTENSIONS = (".xlsx", ".xls")
+
+
+@data_router.delete("/clear-documents/{project_id}")
+async def clear_documents_keep_excel(request: Request, project_id: int):
+    errors = []
+    deleted_files = []
+    kept_files = []
+    deleted_chunks = 0
+    orphans_removed = 0
+
+    nlp_controller = NLPController(
+        vectordb_client=request.app.vectordb_client,
+        generation_client=request.app.generation_client,
+        embedding_client=request.app.embedding_client,
+        reranker_client=request.app.reranker_client,
+        template_parser=request.app.template_parser,
+    )
+    collection_name = nlp_controller.create_collection_name(project_id=project_id)
+    project_path = ProjectController().get_project_path(project_id=project_id)
+
+    to_delete = []
+
+    # ---------- database: vectors -> chunks -> assets, in ONE transaction ----------
+    try:
+        async with request.app.db_client() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT asset_id, asset_name FROM assets "
+                        "WHERE asset_project_id = :pid AND asset_type = :atype"
+                    ),
+                    {"pid": project_id, "atype": AssetTypeEnum.FILE.value},
+                )
+            ).fetchall()
+
+            for asset_id, asset_name in rows:
+                if str(asset_name).lower().endswith(KEEP_EXTENSIONS):
+                    kept_files.append(asset_name)
+                else:
+                    to_delete.append((asset_id, asset_name))
+
+            if to_delete:
+                asset_ids = [a for a, _ in to_delete]
+
+                deleted_chunks = (
+                    await session.execute(
+                        text("SELECT COUNT(*) FROM chunks WHERE chunk_asset_id IN :ids")
+                        .bindparams(bindparam("ids", expanding=True)),
+                        {"ids": asset_ids},
+                    )
+                ).scalar() or 0
+
+                table_exists = (
+                    await session.execute(
+                        text("SELECT to_regclass(:name) IS NOT NULL"),
+                        {"name": collection_name},
+                    )
+                ).scalar()
+
+                if table_exists and deleted_chunks:
+                    await session.execute(
+                        text(
+                            f"DELETE FROM {collection_name} WHERE chunk_id IN "
+                            "(SELECT chunk_id FROM chunks WHERE chunk_asset_id IN :ids)"
+                        ).bindparams(bindparam("ids", expanding=True)),
+                        {"ids": asset_ids},
+                    )
+
+                await session.execute(
+                    text("DELETE FROM chunks WHERE chunk_asset_id IN :ids")
+                    .bindparams(bindparam("ids", expanding=True)),
+                    {"ids": asset_ids},
+                )
+
+                await session.execute(
+                    text("DELETE FROM assets WHERE asset_id IN :ids")
+                    .bindparams(bindparam("ids", expanding=True)),
+                    {"ids": asset_ids},
+                )
+
+            await session.commit()
+
+    except Exception as e:
+        logger.exception(f"[CLEAR DOCUMENTS] database step failed: {e}")
+        return JSONResponse(content={
+            "success": False,
+            "deleted_files": [],
+            "kept_files": kept_files,
+            "deleted_chunks": 0,
+            "orphan_files_removed": 0,
+            "errors": [f"db: {e}"],
+        })
+
+    # ---------- disk: only after the database step succeeded ----------
+    for _, name in to_delete:
+        file_path = os.path.join(project_path, name)
+        try:
+            if os.path.isfile(file_path):
+                os.remove(file_path)
+            deleted_files.append(name)
+        except Exception as e:
+            errors.append(f"{name}: {e}")
+
+    # leftovers that no asset row points to (from older partial deletes); Excel files stay
+    try:
+        if os.path.isdir(project_path):
+            for name in os.listdir(project_path):
+                file_path = os.path.join(project_path, name)
+                if os.path.isfile(file_path) and not name.lower().endswith(KEEP_EXTENSIONS):
+                    os.remove(file_path)
+                    orphans_removed += 1
+    except Exception as e:
+        errors.append(f"orphans: {e}")
+
+    return JSONResponse(content={
+        "success": len(errors) == 0,
+        "deleted_files": deleted_files,
+        "kept_files": kept_files,
+        "deleted_chunks": deleted_chunks,
+        "orphan_files_removed": orphans_removed,
+        "errors": errors,
+    })

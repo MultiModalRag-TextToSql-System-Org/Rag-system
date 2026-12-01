@@ -24,6 +24,8 @@ interface DataState {
   removeFile: (id: string) => void;
 }
 
+const isExcelName = (n: string) => /\.(xlsx|xls)$/i.test(n);
+
 const Ctx = createContext<DataState | null>(null);
 
 export function DataProvider({ children }: { children: ReactNode }) {
@@ -31,7 +33,6 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const { errorText } = useI18n();
 
   const FILES_KEY = `rag.files.${projectId}`;
-  const EXCEL_KEY = `rag.excel.${projectId}`;
 
   const [files, setFiles] = useState<UploadedFile[]>(() => {
     try { return JSON.parse(localStorage.getItem(FILES_KEY) ?? "[]"); } catch { return []; }
@@ -138,12 +139,15 @@ export function DataProvider({ children }: { children: ReactNode }) {
     if (selectedFiles.length === 0) return;
     setError(null); setSummary(null);
     try {
-      await api(`/api/v1/data/delete-files/${projectId}`, {
+      const res = await api<{ success?: boolean; errors?: string[] }>(`/api/v1/data/delete-files/${projectId}`, {
         method: "POST",
         body: { file_ids: selectedFiles }
       });
-      setFiles(prev => prev.filter(f => !selectedFiles.includes(f.file_id)));
-      setSelectedFiles([]);
+      // the server reports failures as "file_id: reason": those files stay in the list
+      const failed = selectedFiles.filter((id) => (res?.errors ?? []).some((e) => e.startsWith(id + ":")));
+      setFiles(prev => prev.filter(f => !selectedFiles.includes(f.file_id) || failed.includes(f.file_id)));
+      setSelectedFiles(failed);
+      if (failed.length > 0) setError((res?.errors ?? []).join(" | "));
     } catch (err) {
       setError(err instanceof ApiError ? errorText(err) : String(err));
     }
@@ -153,10 +157,16 @@ export function DataProvider({ children }: { children: ReactNode }) {
     setError(null); setSummary(null);
     try {
       setStep("reset");
-      await api(`/api/v1/data/reset/${projectId}`, { method: "DELETE" });
-      setFiles([]);
+      const res = await api<{ success?: boolean; errors?: string[] }>(
+        `/api/v1/data/clear-documents/${projectId}`,
+        { method: "DELETE" },
+      );
+      if (res && res.success === false) {
+        throw new Error((res.errors ?? []).join(" | ") || "Clear failed");
+      }
+      // the documents are gone from the server: only Excel files stay in the browser list
+      setFiles((prev) => prev.filter((f) => isExcelName(f.name)));
       setSelectedFiles([]);
-      localStorage.removeItem(EXCEL_KEY);
       setStep("idle");
     } catch (err) {
       setError(err instanceof ApiError ? errorText(err) : String(err));

@@ -16,6 +16,14 @@ databases_router = APIRouter(
 _BAD_REQUEST = (ConnectionNotAllowed, ConnectionTestFailed)
 
 
+def _with_id(connection):
+    """The store returns `connection_id`; the frontend reads `id`. Return both."""
+    if isinstance(connection, dict):
+        return {**connection, "id": connection.get("id") or connection.get("connection_id")}
+    return connection
+
+
+
 # "/test" is declared before "/{project_id}" so it is matched first.
 
 @databases_router.post("/test")
@@ -66,7 +74,7 @@ async def list_connections(project_id: int):
 
     return {
         "success": True,
-        "connections": DatabaseConnectionController().list(project_id),
+        "connections": [_with_id(c) for c in DatabaseConnectionController().list(project_id)],
     }
 
 

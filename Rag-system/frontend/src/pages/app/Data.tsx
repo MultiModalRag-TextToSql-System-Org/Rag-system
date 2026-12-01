@@ -95,7 +95,7 @@ function FilesTab() {
                 </Button>
               )}
               <Button size="sm" variant="danger" onClick={() => setShowResetConfirm(true)} disabled={busy}>
-                <Trash2 className="size-4" /> مسح شامل
+                <Trash2 className="size-4" /> مسح المستندات
               </Button>
             </div>
           </div>
@@ -121,7 +121,7 @@ function FilesTab() {
           <div className="flex flex-col items-start gap-3 border-t border-border bg-elevated/30 px-5 py-4">
             <div className="flex items-start gap-2 text-xs text-muted">
               <Info className="mt-0.5 size-3.5 shrink-0" />
-              <span>اختر ملفات معينة لحذفها، أو اضغط مسح شامل لحذف كل شيء.</span>
+              <span>اختر ملفات معينة لحذفها، أو اضغط مسح المستندات لحذف كل المستندات (ملفات Excel وقواعد البيانات بتفضل).</span>
             </div>
             
             {isProcessing ? (
@@ -157,13 +157,13 @@ function FilesTab() {
           <div className="w-full max-w-sm rounded-2xl border border-border bg-card p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
             <div className="mb-3 flex items-center gap-2 text-warning">
               <AlertTriangle className="size-5" />
-              <h3 className="text-base font-semibold">{t("data.resetAll.title")}</h3>
+              <h3 className="text-base font-semibold">مسح المستندات؟</h3>
             </div>
-            <p className="text-sm text-muted">هيتم مسح جميع الملفات والبيانات المرتبطة بها نهائياً. هل أنت متأكد؟</p>
+            <p className="text-sm text-muted">هيتم مسح كل المستندات (PDF وصور ونصوص) مع بياناتها المفهرسة نهائياً. ملفات Excel وقواعد البيانات واتصالات SQL هتفضل زي ما هي. هل أنت متأكد؟</p>
             <div className="mt-4 flex justify-end gap-2">
               <Button variant="ghost" onClick={() => setShowResetConfirm(false)} disabled={busy}>{t("common.cancel")}</Button>
               <Button variant="danger" onClick={async () => { await resetAll(); setShowResetConfirm(false); }} loading={step === "reset"}>
-                <Trash2 className="size-4" /> {t("data.resetAll.confirm")}
+                <Trash2 className="size-4" /> امسح المستندات
               </Button>
             </div>
           </div>

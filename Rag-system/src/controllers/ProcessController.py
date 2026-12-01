@@ -478,6 +478,37 @@ NO_VISUAL_INFORMATION
 Return a short plain-text answer only.
 """
 
+                    if not ocr_text.strip():
+
+                        # OCR returned nothing (for example the OCR engine is unavailable):
+                        # let the VLM read the text instead of indexing an empty image.
+                        self.logger.warning(
+                            f"OCR returned no text for {file_id}; "
+                            f"using VLM transcription fallback"
+                        )
+
+                        prompt = """
+You are a professional document OCR and transcription system.
+
+Transcribe ALL readable text in this image accurately.
+
+Requirements:
+- Preserve the original language (Arabic, English, or mixed).
+- Preserve exact spelling, names, numbers, dates, IDs, and article numbers.
+- For Arabic, maintain the correct right-to-left reading order.
+- Preserve paragraph structure and headings.
+- Convert tables into Markdown tables without changing cell values.
+- Include handwritten text if readable.
+- Mark unreadable portions as [غير مقروء] instead of guessing.
+- Do not summarize, translate, interpret, or omit repeated content.
+- Do not invent missing words.
+
+Return only the transcription.
+If there is no readable text, return exactly:
+
+NO_VISUAL_INFORMATION
+"""
+
                     vlm_text = (
                         self.vlm_client
                         .analyze_image_base64(
@@ -497,6 +528,10 @@ Return a short plain-text answer only.
             # -----------------------------------------------------
             # Combine OCR + VLM
             # -----------------------------------------------------
+
+            # do not index the "nothing to add" marker as if it were content
+            if vlm_text.strip().upper().startswith("NO_VISUAL_INFORMATION"):
+                vlm_text = ""
 
             content_parts = []
 

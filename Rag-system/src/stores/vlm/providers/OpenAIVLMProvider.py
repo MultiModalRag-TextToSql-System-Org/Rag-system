@@ -80,8 +80,13 @@ class OpenAIVLMProvider(VLMInterface):
                     "role": "user",
                     "content": [
                         {"type": "text", "text": self.process_text(prompt)},
-                        {"type": "image_url",
-                         "image_url": {"url": f"data:{image_type};base64,{image_base64}"}},
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:{image_type};base64,{image_base64}",
+                                "detail": "high"
+                            }
+                        },
                     ],
                 }],
                 max_tokens=max_output_tokens,
