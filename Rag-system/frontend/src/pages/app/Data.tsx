@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import {
   AlertTriangle, ArrowRight, CheckCircle2, Database, FileSpreadsheet, FileText,
-  Info, Loader2, MessageSquare, Play, Square, Trash2, Upload,
+  Info, Loader2, MessageSquare, Play, Trash2, Upload,
 } from "lucide-react";
 import { Link } from "react-router-dom";
 import { Page, PageHeader } from "@/components/layout/PageHeader";
@@ -35,7 +35,7 @@ export default function Data() {
 
 function FilesTab() {
   const { t } = useI18n();
-  const { files, selectedFiles, toggleSelectFile, toggleSelectAll, upload, startPipeline, stopPipeline, deleteSelected, resetAll, step, summary, error, clearError } = useData();
+  const { files, selectedFiles, toggleSelectFile, toggleSelectAll, upload, startPipeline, deleteSelected, resetAll, step, summary, error, clearError } = useData();
   const inputRef = useRef<HTMLInputElement>(null);
 
   const [chunkSize, setChunkSize] = useState(100);
@@ -125,12 +125,10 @@ function FilesTab() {
             </div>
             
             {isProcessing ? (
-              <button
-                onClick={stopPipeline}
-                className="inline-flex h-10 items-center justify-center gap-2 rounded-xl bg-danger/20 px-4 text-sm font-medium text-danger transition-colors hover:bg-danger/30"
-              >
-                <Square className="size-4 fill-current" /> {t("data.stop")} ({stepLabel[step]})
-              </button>
+              <div className="inline-flex h-10 items-center gap-2 rounded-xl bg-primary/10 px-4 text-sm font-medium text-primary">
+                <Loader2 className="size-4 animate-spin" />
+                جاري تنفيذ المهمة على Celery — {stepLabel[step]}
+              </div>
             ) : (
               <Button onClick={() => startPipeline(chunkSize, overlap)} disabled={busy}>
                 <Play className="size-4" /> {t("data.startPipeline")}

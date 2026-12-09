@@ -883,7 +883,7 @@ docker compose stop
 
 ### Access Main Services
 
-- **Application:** http://localhost
+- **Application:** localhosthttp://
 - **API Documentation:** http://localhost:8000/docs
 - **Grafana Monitoring:** http://localhost:3000
 - **Prometheus Metrics:** http://localhost:9090

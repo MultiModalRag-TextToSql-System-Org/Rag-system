@@ -32,18 +32,7 @@ COPY docker/frontend/default.conf /etc/nginx/conf.d/default.conf
 # Copy production build
 COPY --from=builder /app/dist /usr/share/nginx/html
 
-# Run nginx as non-root
-RUN addgroup -S appgroup && \
-    adduser -S -G appgroup appuser && \
-    chown -R appuser:appgroup \
-        /usr/share/nginx/html \
-        /var/cache/nginx \
-        /var/log/nginx \
-        /etc/nginx/conf.d && \
-    touch /var/run/nginx.pid && \
-    chown appuser:appgroup /var/run/nginx.pid
-
-USER appuser
+# Run nginx with permission to bind to port 80
 
 EXPOSE 80
 

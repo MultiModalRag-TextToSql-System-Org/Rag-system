@@ -1,7 +1,8 @@
 from logging.config import fileConfig
+import os
 
-from sqlalchemy import engine_from_config
-from sqlalchemy import pool
+from sqlalchemy import create_engine, pool
+from sqlalchemy.engine import URL
 from schemes import SQLAlchemyBase
 from alembic import context
 
@@ -19,6 +20,34 @@ if config.config_file_name is not None:
 # from myapp import mymodel
 # target_metadata = mymodel.Base.metadata
 target_metadata = SQLAlchemyBase.metadata
+
+
+def get_database_url():
+    host = os.getenv("POSTGRES_HOST")
+
+    if host:
+        required = [
+            "POSTGRES_USERNAME",
+            "POSTGRES_PASSWORD",
+            "POSTGRES_MAIN_DATABASE",
+        ]
+        missing = [key for key in required if not os.getenv(key)]
+        if missing:
+            raise RuntimeError(
+                f"Missing PostgreSQL environment variables: {', '.join(missing)}"
+            )
+
+        return URL.create(
+            drivername="postgresql+psycopg2",
+            username=os.environ["POSTGRES_USERNAME"],
+            password=os.environ["POSTGRES_PASSWORD"],
+            host=host,
+            port=int(os.getenv("POSTGRES_PORT", "5432")),
+            database=os.environ["POSTGRES_MAIN_DATABASE"],
+        )
+
+    # Local fallback: use the URL configured in alembic.ini.
+    return config.get_main_option("sqlalchemy.url")
 
 # other values from the config, defined by the needs of env.py,
 # can be acquired:
@@ -38,7 +67,7 @@ def run_migrations_offline() -> None:
     script output.
 
     """
-    url = config.get_main_option("sqlalchemy.url")
+    url = get_database_url()
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -57,9 +86,8 @@ def run_migrations_online() -> None:
     and associate a connection with the context.
 
     """
-    connectable = engine_from_config(
-        config.get_section(config.config_ini_section, {}),
-        prefix="sqlalchemy.",
+    connectable = create_engine(
+        get_database_url(),
         poolclass=pool.NullPool,
     )
 

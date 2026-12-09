@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef, useState, useCallback, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useState, useCallback, type ReactNode } from "react";
 import { useProject } from "@/hooks/project";
 import { useI18n } from "@/i18n";
 import { api, ApiError } from "@/lib/api";
@@ -14,7 +14,6 @@ interface DataState {
   upload: (fileList: FileList | null) => Promise<void>;
   addFile: (file: UploadedFile) => void;
   startPipeline: (chunkSize: number, overlap: number) => Promise<void>;
-  stopPipeline: () => void;
   deleteSelected: () => Promise<void>; // 👈 ضفنا دي
   resetAll: () => Promise<void>;
   step: PipelineStep;
@@ -47,7 +46,6 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const [step, setStep] = useState<PipelineStep>("idle");
   const [summary, setSummary] = useState<{ files: number; chunks: number; indexed: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
 
   const addFile = useCallback((file: UploadedFile) => {
     setFiles((prev) => {
@@ -92,45 +90,80 @@ export function DataProvider({ children }: { children: ReactNode }) {
   };
 
   const startPipeline = async (chunkSize: number, overlap: number) => {
-    setError(null); setSummary(null);
-    abortRef.current = new AbortController();
-    const signal = abortRef.current.signal;
+    setError(null);
+    setSummary(null);
+    setStep("process");
 
     try {
-      setStep("process");
-      const proc = await api<{ processed_files?: number; inserted_chunks?: number }>(`/api/v1/data/process/${projectId}`, {
-        body: { chunk_size: chunkSize, overlap_size: overlap, do_reset: 0 },
-        signal,
-      });
-      
-      setStep("index");
-      const idx = await api<{ inserted_items_count?: number }>(`/api/v1/nlp/index/push/${projectId}`, {
-        body: { do_reset: 0 },
-        signal,
-      });
+      // Submit one Celery job: processing + chunking + indexing.
+      const submitted = await api<{ job_id: string; status: string }>(
+        `/api/v1/data/jobs/process/${projectId}`,
+        {
+          method: "POST",
+          body: {
+            chunk_size: chunkSize,
+            overlap_size: overlap,
+            do_reset: 0,
+          },
+        },
+      );
 
-      setStep("done");
-      setSummary({
-        files: proc.processed_files ?? 0,
-        chunks: proc.inserted_chunks ?? 0,
-        indexed: idx.inserted_items_count ?? 0,
-      });
-    } catch (err) {
-      if ((err as Error).name === "AbortError") {
-        setStep("idle"); 
-        return;
+      if (!submitted.job_id) {
+        throw new Error("السيرفر لم يرجع رقم مهمة Celery.");
       }
-      setError(err instanceof ApiError ? errorText(err) : String(err));
-      setStep("idle");
-    } finally {
-      abortRef.current = null;
-    }
-  };
 
-  const stopPipeline = () => {
-    if (abortRef.current) {
-      abortRef.current.abort();
-      abortRef.current = null;
+      // Poll the job until Celery reports SUCCESS or FAILURE.
+      const delay = (ms: number) =>
+        new Promise((resolve) => window.setTimeout(resolve, ms));
+
+      for (let attempt = 0; attempt < 1800; attempt++) {
+        await delay(2000);
+
+        const job = await api<{
+          job_id: string;
+          status: string;
+          result?: {
+            success?: boolean;
+            processed_files?: number;
+            inserted_chunks?: number;
+            indexed_chunks?: number;
+            failed_files?: unknown[];
+          };
+          error?: string;
+          progress?: { stage?: string };
+        }>(`/api/v1/data/jobs/${submitted.job_id}`);
+
+        if (job.status === "FAILURE") {
+          throw new Error(job.error || "Celery task failed.");
+        }
+
+        if (job.status === "SUCCESS") {
+          const result = job.result;
+          if (!result?.success) {
+            throw new Error("انتهت المهمة لكن النتيجة لم تؤكد نجاح المعالجة.");
+          }
+
+          setStep("done");
+          setSummary({
+            files: result.processed_files ?? 0,
+            chunks: result.inserted_chunks ?? 0,
+            indexed: result.indexed_chunks ?? 0,
+          });
+          return;
+        }
+
+        if (job.status === "STARTED" && job.progress?.stage === "indexing") {
+          setStep("index");
+        } else {
+          setStep("process");
+        }
+      }
+
+      throw new Error(
+        "انتهت مهلة متابعة المهمة. قد تكون المعالجة ما زالت مستمرة على السيرفر؛ راجع حالة Celery قبل إعادة تشغيلها.",
+      );
+    } catch (err) {
+      setError(err instanceof ApiError ? errorText(err) : String(err));
       setStep("idle");
     }
   };
@@ -175,7 +208,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
   };
 
   return (
-    <Ctx.Provider value={{ files, selectedFiles, toggleSelectFile, toggleSelectAll, upload, addFile, startPipeline, stopPipeline, deleteSelected, resetAll, step, summary, error, clearError: () => setError(null), removeFile }}>
+    <Ctx.Provider value={{ files, selectedFiles, toggleSelectFile, toggleSelectAll, upload, addFile, startPipeline, deleteSelected, resetAll, step, summary, error, clearError: () => setError(null), removeFile }}>
       {children}
     </Ctx.Provider>
   );

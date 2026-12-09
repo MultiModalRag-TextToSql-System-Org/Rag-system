@@ -1,0 +1,195 @@
+name: Build and Deploy RAG System
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-north-1
+  ECR_BACKEND: multimodal-rag-demo-backend
+  ECR_FRONTEND: multimodal-rag-demo-frontend
+  ECS_CLUSTER: multimodal-rag-demo-cluster
+  BACKEND_SERVICE: multimodal-rag-demo-backend-service
+  FRONTEND_SERVICE: multimodal-rag-demo-frontend-service
+  WORKER_SERVICE: multimodal-rag-demo-worker-service
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python syntax validation
+        run: |
+          python - <<'PYCODE'
+          from pathlib import Path
+          import py_compile
+
+          for path in Path("src").rglob("*.py"):
+              if ".venv" in path.parts or "__pycache__" in path.parts:
+                  continue
+              py_compile.compile(str(path), doraise=True)
+
+          print("Python syntax validation passed.")
+          PYCODE
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push backend
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build \
+            -f docker/rag/Dockerfile \
+            -t "$REGISTRY/$ECR_BACKEND:$IMAGE_TAG" .
+          docker push "$REGISTRY/$ECR_BACKEND:$IMAGE_TAG"
+
+      - name: Build and push frontend
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build \
+            -f docker/frontend/Dockerfile \
+            -t "$REGISTRY/$ECR_FRONTEND:$IMAGE_TAG" .
+          docker push "$REGISTRY/$ECR_FRONTEND:$IMAGE_TAG"
+
+      - name: Deploy backend
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          IMAGE="$REGISTRY/$ECR_BACKEND:$IMAGE_TAG"
+
+          aws ecs describe-task-definition \
+            --task-definition multimodal-rag-demo-backend \
+            --query taskDefinition > backend-task.json
+
+          jq --arg IMAGE "$IMAGE" '
+            .containerDefinitions |= map(
+              if .name == "fastapi" then .image = $IMAGE else . end
+            )
+            | del(
+              .taskDefinitionArn,
+              .revision,
+              .status,
+              .requiresAttributes,
+              .compatibilities,
+              .registeredAt,
+              .registeredBy
+            )
+          ' backend-task.json > backend-task-new.json
+
+          TASK_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://backend-task-new.json \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          aws ecs update-service \
+            --cluster "$ECS_CLUSTER" \
+            --service "$BACKEND_SERVICE" \
+            --task-definition "$TASK_ARN" >/dev/null
+
+
+      - name: Deploy Celery worker
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          IMAGE="$REGISTRY/$ECR_BACKEND:$IMAGE_TAG"
+
+          aws ecs describe-task-definition \
+            --task-definition multimodal-rag-demo-worker \
+            --query taskDefinition > worker-task.json
+
+          jq --arg IMAGE "$IMAGE" '
+            .containerDefinitions |= map(
+              if .name == "celery-worker" then .image = $IMAGE else . end
+            )
+            | del(
+              .taskDefinitionArn,
+              .revision,
+              .status,
+              .requiresAttributes,
+              .compatibilities,
+              .registeredAt,
+              .registeredBy
+            )
+          ' worker-task.json > worker-task-new.json
+
+          TASK_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://worker-task-new.json \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          aws ecs update-service \
+            --cluster "$ECS_CLUSTER" \
+            --service "$WORKER_SERVICE" \
+            --task-definition "$TASK_ARN" >/dev/null
+
+      - name: Deploy frontend
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          IMAGE="$REGISTRY/$ECR_FRONTEND:$IMAGE_TAG"
+
+          aws ecs describe-task-definition \
+            --task-definition multimodal-rag-demo-frontend \
+            --query taskDefinition > frontend-task.json
+
+          jq --arg IMAGE "$IMAGE" '
+            .containerDefinitions |= map(
+              if .name == "frontend" then .image = $IMAGE else . end
+            )
+            | del(
+              .taskDefinitionArn,
+              .revision,
+              .status,
+              .requiresAttributes,
+              .compatibilities,
+              .registeredAt,
+              .registeredBy
+            )
+          ' frontend-task.json > frontend-task-new.json
+
+          TASK_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://frontend-task-new.json \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          aws ecs update-service \
+            --cluster "$ECS_CLUSTER" \
+            --service "$FRONTEND_SERVICE" \
+            --task-definition "$TASK_ARN" >/dev/null
+
+      - name: Wait for ECS services
+        run: |
+          aws ecs wait services-stable \
+            --cluster "$ECS_CLUSTER" \
+            --services "$BACKEND_SERVICE" "$FRONTEND_SERVICE" "$WORKER_SERVICE"
+
+      - name: Deployment summary
+        run: |
+          echo "Deployment completed successfully."
+          echo "Commit: $GITHUB_SHA"

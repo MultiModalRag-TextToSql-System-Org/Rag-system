@@ -1524,3 +1524,305 @@ docker compose config --quiet
 # 22. License
 
 Internal project. All rights reserved.
+
+---
+
+# 23. AWS Production Architecture
+
+The production deployment is designed around AWS-managed infrastructure and containerized application services. The architecture separates HTTP request handling, asynchronous processing, relational storage, file storage, and monitoring.
+
+## 23.1 AWS Architecture
+
+```mermaid
+flowchart TB
+    USER["Users / Browser"]
+    CDN["CloudFront CDN"]
+    ALB["Application Load Balancer"]
+
+    subgraph AWS["AWS Cloud · eu-north-1"]
+        ECR["Amazon ECR<br/>Backend / Frontend Images"]
+
+        subgraph ECS["Amazon ECS · Fargate"]
+            FE["Frontend Service<br/>Nginx"]
+            BE["Backend Service<br/>FastAPI"]
+            WORKER["Celery Worker Service"]
+        end
+
+        MQ["RabbitMQ<br/>Celery Message Broker"]
+        REDIS["Redis<br/>Optional Cache / Result Backend"]
+
+        subgraph DB["Database Layer"]
+            PRIMARY[("Amazon RDS PostgreSQL<br/>Primary Database")]
+            REPLICA[("RDS Read Replica<br/>Read Workloads")]
+        end
+
+        S3[("Amazon S3<br/>Uploaded Files / Stored Objects")]
+
+        CW["Amazon CloudWatch<br/>Logs / Metrics / Alarms"]
+    end
+
+    USER --> CDN --> ALB
+    ALB --> FE
+    ALB --> BE
+
+    ECR -. "Pull container images" .-> ECS
+
+    BE --> PRIMARY
+    BE --> REPLICA
+    BE --> S3
+
+    BE --> MQ
+    MQ --> WORKER
+
+    WORKER --> PRIMARY
+    WORKER --> S3
+    WORKER --> REDIS
+
+    BE -. "Application logs" .-> CW
+    WORKER -. "Worker logs" .-> CW
+    FE -. "Container logs" .-> CW
+```
+
+> This diagram represents the production architecture and its intended service relationships. Optional components must be enabled and configured before they are considered active.
+
+## 23.2 AWS Component Responsibilities
+
+| AWS service / component | Responsibility |
+|---|---|
+| Amazon ECR | Stores versioned Docker images for backend and frontend services |
+| Amazon ECS | Orchestrates container deployment and service management |
+| AWS Fargate | Runs ECS tasks without requiring management of EC2 worker instances |
+| Application Load Balancer (ALB) | Receives HTTP/HTTPS traffic and routes requests to healthy application targets |
+| Backend ECS Service | Runs FastAPI and handles API requests, RAG, SQL, and application orchestration |
+| Frontend ECS Service | Runs Nginx and serves the built React application |
+| Celery Worker Service | Executes asynchronous tasks outside the API request lifecycle |
+| RabbitMQ | Message broker that receives and distributes Celery tasks |
+| Amazon RDS PostgreSQL | Primary relational database for application records and metadata |
+| RDS Read Replica | Provides a separate read endpoint for supported read workloads |
+| Amazon S3 | Object storage for uploaded documents and other persistent files |
+| Redis | Optional caching and/or Celery result-backend component, depending on configuration |
+| Amazon CloudWatch | Collects container logs and operational metrics and supports alarms |
+
+## 23.3 Container Image Lifecycle: ECR → ECS → Fargate
+
+The application uses Docker images to package its services.
+
+1. The backend and frontend Docker images are built from their respective Dockerfiles.
+2. The images are tagged using the Git commit SHA.
+3. GitHub Actions authenticates with AWS using GitHub OIDC.
+4. The workflow pushes the images to their corresponding ECR repositories.
+5. ECS task definitions reference the new image tags.
+6. ECS services deploy the updated task definitions.
+7. ECS replaces tasks and waits for the services to become stable.
+
+The Celery worker uses the backend image with a different container command, allowing the API and background worker to share application dependencies while running different processes.
+
+**Why Fargate?**
+
+Fargate provides serverless container execution. ECS manages task placement and service lifecycle, while AWS manages the underlying compute infrastructure.
+
+This removes the need to manually provision and maintain EC2 instances for the application containers.
+
+## 23.4 Application Load Balancer
+
+The Application Load Balancer is the HTTP entry point for the application.
+
+Its responsibilities include:
+
+- Receiving incoming HTTP/HTTPS requests.
+- Forwarding requests to the appropriate target group.
+- Distributing requests across healthy backend targets.
+- Performing health checks.
+- Avoiding unhealthy targets when routing traffic.
+
+The backend should not be exposed directly to unrestricted public traffic. Access should be controlled through the load balancer, security groups, and the configured network architecture.
+
+## 23.5 Asynchronous Processing: Celery and RabbitMQ
+
+Some operations can take longer than a normal HTTP request should remain open. Examples include document processing, OCR, ingestion, embedding generation, and other background workloads when implemented as asynchronous tasks.
+
+Celery allows these operations to run in separate worker processes.
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant API as FastAPI
+    participant MQ as RabbitMQ
+    participant Worker as Celery Worker
+    participant S3 as Amazon S3
+    participant DB as PostgreSQL
+
+    User->>API: Submit processing request
+    API->>MQ: Publish background task
+    API-->>User: Return task acknowledgement
+
+    MQ->>Worker: Deliver task
+    Worker->>S3: Read source file when required
+    Worker->>Worker: Extract / OCR / Chunk / Embed
+    Worker->>DB: Persist processing results
+    Worker-->>MQ: Acknowledge successful task
+```
+
+**Celery responsibilities:**
+
+- Executes background tasks independently of FastAPI workers.
+- Supports task queues and worker concurrency.
+- Separates long-running processing from normal HTTP request handling.
+- Allows workers to scale independently from the API service.
+
+**RabbitMQ responsibilities:**
+
+- Acts as the message broker.
+- Receives task messages published by the API.
+- Routes messages to the appropriate queues.
+- Delivers messages to available Celery workers.
+
+The API and worker services are separate ECS services, so their desired task counts can be adjusted independently.
+
+## 23.6 Primary Database and Read Replica
+
+The relational database layer separates write operations from supported read workloads.
+
+```mermaid
+flowchart TB
+    APP["FastAPI Backend"]
+    ROUTER["Database Access Layer"]
+
+    PRIMARY[("RDS PostgreSQL<br/>Primary")]
+    REPLICA[("RDS Read Replica")]
+
+    APP --> ROUTER
+    ROUTER -->|"INSERT / UPDATE / DELETE<br/>Transactions / Migrations"| PRIMARY
+    ROUTER -->|"Eligible SELECT workloads"| REPLICA
+    PRIMARY -. "Asynchronous replication" .-> REPLICA
+```
+
+**Primary database:**
+
+- Handles application writes.
+- Handles transactions that require the primary database.
+- Receives schema migrations.
+- Acts as the source database for replication.
+
+**Read replica:**
+
+- Provides a separate endpoint for supported read workloads.
+- Can reduce read pressure on the primary database.
+- Can be used for reporting or read-heavy operations where replication lag is acceptable.
+
+Important considerations:
+
+- Writes must go to the primary database.
+- Read-after-write operations may need to use the primary to avoid replication-lag inconsistencies.
+- A read replica is not automatically a replacement for a backup.
+- Database routing must be implemented in the application or database access layer; creating a replica alone does not automatically distribute queries.
+
+## 23.7 S3 Object Storage
+
+Amazon S3 provides durable object storage for files that should not depend on the lifecycle of an ECS task.
+
+Typical use cases include:
+
+- Uploaded PDFs and documents.
+- Original files used during ingestion.
+- Processed artifacts where persistent object storage is required.
+- Files shared between backend and worker tasks.
+
+A typical file-processing flow is:
+
+1. The API receives and validates the upload.
+2. The source file is stored in S3.
+3. The application records its object key and metadata.
+4. A background task is published to RabbitMQ.
+5. The worker retrieves the file from S3.
+6. The worker processes the document and persists the resulting records and embeddings.
+
+S3 bucket access should use IAM roles and least-privilege permissions. Public access should remain blocked unless explicitly required and secured.
+
+## 23.8 RAG Retrieval and Reranking in Production
+
+The production RAG workflow preserves the retrieval stages used by the application:
+
+```mermaid
+flowchart TB
+    QUESTION["User Question"]
+    EMB["Query Embedding"]
+    SEARCH["Vector Search"]
+    FILTER["Project / Metadata Filtering"]
+    CANDIDATES["Candidate Chunks"]
+    RERANK["Cross-Encoder Reranker"]
+    CONTEXT["Final Context Selection"]
+    LLM["LLM Generation"]
+    ANSWER["Grounded Answer + Sources"]
+
+    QUESTION --> EMB --> SEARCH --> FILTER
+    FILTER --> CANDIDATES --> RERANK --> CONTEXT
+    QUESTION --> LLM
+    CONTEXT --> LLM --> ANSWER
+```
+
+The reranker improves the ordering of retrieved candidates by scoring their relevance against the original question.
+
+The configured cross-encoder example is:
+
+`BAAI/bge-reranker-v2-m3`
+
+The reranker is distinct from the embedding model:
+
+- Embeddings support efficient candidate retrieval.
+- The reranker evaluates query-document relevance more directly.
+- The LLM generates the final response using the selected context.
+
+The vector backend remains controlled by the application's vector database configuration.
+
+## 23.9 Text-to-SQL and Excel-to-SQL in Production
+
+The production architecture supports two distinct SQL workflows.
+
+**Text-to-SQL:**
+
+1. The user submits a natural-language database question.
+2. The backend resolves the selected database connection.
+3. The application retrieves the accessible schema.
+4. The LLM generates a candidate SQL query.
+5. SQLGlot parses and validates the query.
+6. Application guardrails enforce the configured read-only policy and limits.
+7. The query executes through the selected SQL provider.
+8. The application returns the query and its result.
+
+**Excel-to-SQL:**
+
+1. The user uploads an Excel workbook.
+2. The backend extracts sheets and tabular data using OpenPyXL.
+3. The application creates or loads the corresponding project-scoped SQLite database.
+4. The schema is inspected.
+5. The LLM generates SQL based on the user's question and available schema.
+6. The SQL validator checks the generated query.
+7. SQLite executes the validated query.
+8. The application returns the result.
+
+Excel-to-SQL uses the project-specific SQLite storage path. It should not be confused with the primary PostgreSQL database or the RDS read replica.
+
+## 23.10 Network and Security Architecture
+
+The AWS network should follow least-privilege access principles.
+
+| Component | Recommended access |
+|---|---|
+| Application Load Balancer | Public ingress for configured HTTP/HTTPS traffic |
+| Frontend / Backend ECS tasks | Private subnets where supported by the deployment |
+| Celery workers | Private subnets; no direct public inbound access |
+| RDS PostgreSQL | Private database subnets |
+| RabbitMQ | Accessible only to authorized application and worker security groups |
+| Redis | Private access from authorized services only |
+| S3 | Access through IAM permissions and controlled network connectivity |
+
+Security group relationships should follow these principles:
+
+- ALB accepts traffic only on the configured listener ports.
+- Application tasks accept inbound traffic from the ALB security group or explicitly authorized internal services.
+- Workers accept no unrestricted public inbound traffic.
+- RDS accepts PostgreSQL traffic only from authorized application security groups.
+- RabbitMQ and Redis are not publicly exposed.
+- ECS tasks use IAM task roles instead of embedded AWS credentials.
+- Private subnet tasks require an appropriate outbound path, such as NAT Gateway or VPC endpoints, for the AWS services and external

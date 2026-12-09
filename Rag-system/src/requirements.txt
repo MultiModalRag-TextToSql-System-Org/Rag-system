@@ -41,3 +41,6 @@ py-spy==0.4.3
 locust==2.47.0
 paddleocr==3.7.0
 paddlepaddle==3.2.2
+celery[redis]==5.5.3
+redis==5.2.1
+boto3==1.42.0

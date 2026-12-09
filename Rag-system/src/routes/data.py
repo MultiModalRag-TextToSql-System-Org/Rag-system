@@ -15,6 +15,7 @@ from models.db_schemes import DataChunk, Asset
 from models.enums.AssetTypeEnum import AssetTypeEnum
 from pydantic import BaseModel
 from sqlalchemy import bindparam, delete, text
+from services.storage.S3StorageService import S3StorageService
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -53,13 +54,29 @@ async def upload_data(
         logger.error(f"Error while uploading file: {e}")
         return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"signal": ResponseSignal.FILE_UPLOAD_FAILED.value})
 
+    asset_config = {"original_filename": file.filename}
+
+    # Upload to S3 when configured (AWS); preserve local-only mode otherwise.
+    if os.getenv("S3_BUCKET_NAME"):
+        s3_key = f"projects/{project.project_id}/uploads/{file_id}"
+        try:
+            storage = S3StorageService()
+            await storage.aupload_file(file_path=file_path, object_key=s3_key)
+            asset_config["s3_key"] = s3_key
+        except Exception as e:
+            logger.exception("S3 upload failed for %s", file_id)
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"signal": "S3_UPLOAD_FAILED"},
+            )
+
     asset_model = await AssetModel.create_instance(db_client=request.app.db_client)
     asset_resource = Asset(
         asset_project_id=project.project_id,
         asset_type=AssetTypeEnum.FILE.value,
         asset_name=file_id,
         asset_size=os.path.getsize(file_path),
-        asset_config={"original_filename": file.filename}
+        asset_config=asset_config
     )
     asset_record = await asset_model.create_asset(asset=asset_resource)
 
@@ -151,6 +168,78 @@ async def process_endpoint(
 
     return JSONResponse(content={"signal": ResponseSignal.PROCESSING_SUCCESS.value, "inserted_chunks": no_records, "processed_files": no_files})
 
+
+
+# =========================================================
+# ASYNC DOCUMENT JOBS
+# =========================================================
+
+@data_router.post("/jobs/process/{project_id}", status_code=202)
+async def submit_document_job(
+    project_id: int,
+    process_request: ProcessRequest,
+):
+    if not os.getenv("CELERY_BROKER_URL") or not os.getenv("CELERY_RESULT_BACKEND"):
+        return JSONResponse(
+            status_code=503,
+            content={"signal": "CELERY_NOT_CONFIGURED"},
+        )
+
+    try:
+        from tasks.rag_tasks import process_and_index_task
+
+        task = process_and_index_task.apply_async(
+            kwargs={
+                "project_id": project_id,
+                "chunk_size": process_request.chunk_size,
+                "overlap_size": process_request.overlap_size,
+                "do_reset": bool(process_request.do_reset),
+                "file_id": process_request.file_id,
+            }
+        )
+
+        return JSONResponse(
+            status_code=202,
+            content={"job_id": task.id, "status": "PENDING"},
+        )
+    except Exception:
+        logger.exception("Could not submit document processing job.")
+        return JSONResponse(
+            status_code=503,
+            content={"signal": "JOB_SUBMISSION_FAILED"},
+        )
+
+
+@data_router.get("/jobs/{job_id}")
+async def get_document_job_status(job_id: str):
+    if not os.getenv("CELERY_BROKER_URL") or not os.getenv("CELERY_RESULT_BACKEND"):
+        return JSONResponse(
+            status_code=503,
+            content={"signal": "CELERY_NOT_CONFIGURED"},
+        )
+
+    try:
+        from tasks.celery_app import celery_app
+        from celery.result import AsyncResult
+
+        job = AsyncResult(job_id, app=celery_app)
+        response = {"job_id": job_id, "status": job.state}
+
+        if job.state == "SUCCESS":
+            response["result"] = job.result
+        elif job.state == "FAILURE":
+            response["error"] = str(job.info)
+        elif job.state == "STARTED" and isinstance(job.info, dict):
+            response["progress"] = job.info
+
+        return JSONResponse(content=response)
+
+    except Exception:
+        logger.exception("Could not retrieve job status.")
+        return JSONResponse(
+            status_code=503,
+            content={"signal": "JOB_STATUS_UNAVAILABLE"},
+        )
 
 # =========================================================
 # DELETION ENDPOINTS (Fixing Foreign Key Issue)

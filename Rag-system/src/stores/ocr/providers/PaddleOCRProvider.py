@@ -25,9 +25,9 @@ class PaddleOCRProvider(OCRInterface):
 
             self._ocr_engines[lang] = PaddleOCR(
                 lang=lang,
-                use_doc_orientation_classify=True,
-                use_doc_unwarping=True,
-                use_textline_orientation=True,
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_textline_orientation=False,
                 device = "cpu"
             )
 

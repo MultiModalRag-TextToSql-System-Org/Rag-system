@@ -1,7 +1,9 @@
 from fastapi import APIRouter, Request, HTTPException
+from fastapi.responses import JSONResponse
 from routes.schemes.video import VideoIngestRequest, VideoIngestResponse
 from controllers.VideoController import VideoController
 import traceback
+import os
 
 video_router = APIRouter(prefix="/api/v1/video", tags=["Video"])
 
@@ -23,3 +25,39 @@ async def ingest_video(request: Request, project_id: int, body: VideoIngestReque
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
+
+@video_router.post("/jobs/ingest/{project_id}", status_code=202)
+async def submit_video_job(
+    project_id: int,
+    body: VideoIngestRequest,
+):
+    if not os.getenv("CELERY_BROKER_URL") or not os.getenv("CELERY_RESULT_BACKEND"):
+        return JSONResponse(
+            status_code=503,
+            content={"signal": "CELERY_NOT_CONFIGURED"},
+        )
+
+    try:
+        from tasks.rag_tasks import ingest_video_task
+
+        task = ingest_video_task.apply_async(
+            kwargs={
+                "project_id": project_id,
+                "video_url": body.video_url,
+                "provider": body.provider,
+                "language": body.language,
+                "chunk_size": body.chunk_size,
+                "chunk_overlap": body.chunk_overlap,
+            }
+        )
+
+        return JSONResponse(
+            status_code=202,
+            content={"job_id": task.id, "status": "PENDING"},
+        )
+    except Exception:
+        traceback.print_exc()
+        return JSONResponse(
+            status_code=503,
+            content={"signal": "VIDEO_JOB_SUBMISSION_FAILED"},
+        )
