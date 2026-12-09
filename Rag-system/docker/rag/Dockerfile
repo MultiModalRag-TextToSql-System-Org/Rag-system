@@ -41,7 +41,7 @@ COPY src/ .
 # ---------- Alembic ----------
 RUN mkdir -p /app/models/db_schemes/ragsystem/
 
-COPY docker/rag/alembic.ini \
+COPY src/models/db_schemes/ragsystem/alembic.ini.example \
     /app/models/db_schemes/ragsystem/alembic.ini
 
 # ---------- Entrypoint ----------
